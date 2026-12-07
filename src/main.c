@@ -1082,8 +1082,10 @@ static void read_ff_cfg(void)
 
         case FFCFG_write_drain: {
             const static uint8_t v[] = {
-                WDRAIN_realtime, WDRAIN_eot, WDRAIN_instant };
-            ff_cfg.write_drain = v[word_index(opts.arg, "realtime\0eot\0")];
+                WDRAIN_realtime, WDRAIN_eot, WDRAIN_background,
+                WDRAIN_instant };
+            ff_cfg.write_drain = v[
+                word_index(opts.arg, "realtime\0eot\0background\0")];
             break;
         }
 

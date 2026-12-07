@@ -74,6 +74,7 @@ enum {
 static void hfe_seek_track(struct image *im, uint16_t track);
 
 static const struct image_handler hfe_image_handler;
+static const struct image_handler hfe_v3_image_handler;
 
 const struct image_handler *hfe_open(struct image *im)
 {
@@ -144,7 +145,7 @@ const struct image_handler *hfe_open(struct image *im)
     }
 #endif
 
-    return &hfe_image_handler;
+    return im->hfe.is_v3 ? &hfe_v3_image_handler : &hfe_image_handler;
 }
 
 static void hfe_seek_track(struct image *im, uint16_t track)
@@ -165,6 +166,7 @@ static void hfe_seek_track(struct image *im, uint16_t track)
         im->ticks_per_cell = ((sampleclk_stk(im->stk_per_rev) * 16u)
                               / im->tracklen_bc);
         im->write_bc_ticks = im->ticks_per_cell / 16;
+        im->tracklen_ticks = im->tracklen_bc * im->ticks_per_cell;
     } else {
         im->tracklen_ticks = im->tracklen_bc * im->ticks_per_cell;
         im->stk_per_rev = stk_sampleclk(im->tracklen_ticks / 16);
@@ -365,6 +367,34 @@ out:
     return nr - todo;
 }
 
+static uint32_t hfe_get_cells(
+    struct image *im, uint8_t *trk, uint32_t pos, uint32_t nr)
+{
+    struct image_buf *bc = &im->bufs.read_bc;
+    const uint8_t *bc_b = bc->p;
+    uint32_t bc_c = bc->cons, bc_mask = bc->len - 1, done = 0, n;
+    uint8_t x, mask;
+
+    while ((done < nr) && (bc_c != bc->prod)) {
+        /* The stream and the track are at the same bit of a byte. */
+        n = min(8 - (pos % 8), nr - done);
+        mask = (uint8_t)(0xff << (8 - n)) >> (pos % 8);
+        x = _rbit32(bc_b[(bc_c / 8) & bc_mask]) >> 24;
+        trk[pos / 8] = (trk[pos / 8] & ~mask) | (x & mask);
+        bc_c += n;
+        pos += n;
+        done += n;
+        if (pos == im->tracklen_bc) {
+            /* Skip tail of current 256-byte block. */
+            bc_c = (bc_c + 256*8-1) & ~(256*8-1);
+            break;
+        }
+    }
+
+    bc->cons = bc_c;
+    return done;
+}
+
 static bool_t hfe_write_track(struct image *im)
 {
     const unsigned int batch_secs = 8;
@@ -533,6 +563,15 @@ static bool_t hfe_write_track(struct image *im)
 }
 
 static const struct image_handler hfe_image_handler = {
+    .setup_track = hfe_setup_track,
+    .read_track = hfe_read_track,
+    .rdata_flux = hfe_rdata_flux,
+    .write_track = hfe_write_track,
+    .get_cells = hfe_get_cells,
+};
+
+/* The opcodes make a v3 stream more than bitcells. */
+static const struct image_handler hfe_v3_image_handler = {
     .setup_track = hfe_setup_track,
     .read_track = hfe_read_track,
     .rdata_flux = hfe_rdata_flux,

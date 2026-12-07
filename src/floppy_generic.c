@@ -107,6 +107,39 @@ struct exti_irq {
 #include "gotek/floppy.c"
 #endif
 
+#if TARGET == TARGET_quickdisk
+#define dma_rd_reset(drv) ((void)0)
+#else
+static void dma_rd_reset(struct drive *drv);
+#endif
+static unsigned int drive_calc_track(struct drive *drv);
+static void rdata_start(void);
+
+#if TARGET == TARGET_shugart
+#include "background.c"
+#else
+static const struct {
+    bool_t on;
+} bg;
+#define bg_alloc(im) ((void)0)
+#define bg_off() ((void)0)
+#define bg_load_start(im, track, step_start) ((void)(step_start))
+#define bg_load(im) FALSE
+#define bg_rdata_flux(tbuf, nr) 0
+#define bg_ticks_since_index() 0
+#endif
+
+/* The read stream, from the image or from the background track buffer. */
+static uint16_t rd_flux(struct image *im, uint16_t *tbuf, uint16_t nr)
+{
+    return bg.on ? bg_rdata_flux(tbuf, nr) : image_rdata_flux(im, tbuf, nr);
+}
+
+static uint32_t rd_ticks_since_index(struct image *im)
+{
+    return bg.on ? bg_ticks_since_index() : image_ticks_since_index(im);
+}
+
 /* Initialise IRQs according to statically-defined exti_irqs[]. */
 static void floppy_init_irqs(void)
 {
@@ -210,6 +243,8 @@ static void floppy_mount(struct slot *slot)
         im->bufs.read_bc.len = im->bufs.write_bc.len / 2;
         im->bufs.read_bc.p = (char *)im->bufs.write_bc.p
             + im->bufs.read_bc.len;
+
+        bg_alloc(im);
 
         /* Any remaining space is used for staging I/O to mass storage, shared
          * between read and write paths (Change of use of this memory space is
@@ -363,6 +398,7 @@ static void wdata_stop(void)
         drive_set_restart_pos(drv);
         break;
     case WDRAIN_realtime:
+    case WDRAIN_background:
         /* Nothing to do. */
         break;
     case WDRAIN_eot:
@@ -378,7 +414,8 @@ static void wdata_stop(void)
     image->wr_prod++;
 
 #if TARGET == TARGET_shugart || TARGET == TARGET_apple2
-    if (!ff_cfg.index_suppression && ff_cfg.write_drain != WDRAIN_realtime) {
+    if (!ff_cfg.index_suppression && ff_cfg.write_drain != WDRAIN_realtime
+        && ff_cfg.write_drain != WDRAIN_background) {
         /* Opportunistically insert an INDEX pulse ahead of writeback. */
         drive_change_output(drv, outp_index, TRUE);
         index.fake_fired = TRUE;
@@ -434,6 +471,10 @@ static void wdata_start(void)
 
     /* Exit head-settling state. Ungates INDEX signal. */
     cmpxchg(&drive.step.state, STEP_settling, 0);
+
+    /* The main loop may be too busy to reset the read stream. */
+    if (bg.on)
+        IRQx_set_pending(dma_wdata_irq);
 }
 
 /* Called from IRQ context to stop the read stream. */
@@ -497,7 +538,8 @@ out:
 static void floppy_read_data(struct drive *drv)
 {
     /* Read some track data if there is buffer space. */
-    if (image_read_track(drv->image) && dma_rd->kick_dma_irq) {
+    if ((bg.on ? bg_load(drv->image) : image_read_track(drv->image))
+        && dma_rd->kick_dma_irq) {
         /* We buffered some more data and the DMA handler requested a kick. */
         dma_rd->kick_dma_irq = FALSE;
         IRQx_set_pending(dma_rdata_irq);
@@ -518,7 +560,11 @@ static bool_t dma_wr_handle(struct drive *drv)
     if (!drv->writing) {
 
         /* Bail out of read mode. */
-        if (dma_rd->state != DMA_inactive) {
+        if (bg.on) {
+            /* The read stream runs on without us. If the head has moved then
+             * it stays stopped, but the index must not. */
+            dma_rd_reset(drv);
+        } else if (dma_rd->state != DMA_inactive) {
             ASSERT(dma_rd->state == DMA_stopping);
             if (dma_rd_handle(drv))
                 return TRUE;
@@ -562,6 +608,10 @@ static bool_t dma_wr_handle(struct drive *drv)
 
         /* This particular write is completed. */
         drv->writing = FALSE;
+
+        /* The read stream may have been waiting for that. */
+        if (bg.on)
+            IRQx_set_pending(dma_wdata_irq);
     }
 
     return FALSE;
@@ -612,8 +662,8 @@ static void IRQ_rdata_dma(void)
 
     /* Now attempt to fill the contiguous stretch with flux data calculated 
      * from buffered image data. */
-    prev_ticks_since_index = image_ticks_since_index(drv->image);
-    dma_rd->prod += done = image_rdata_flux(
+    prev_ticks_since_index = rd_ticks_since_index(drv->image);
+    dma_rd->prod += done = rd_flux(
         drv->image, &dma_rd->buf[dma_rd->prod], nr);
     dma_rd->prod &= buf_mask;
     if (done != nr) {
@@ -625,7 +675,7 @@ static void IRQ_rdata_dma(void)
     }
 
     /* Check if we have crossed the index mark. If not, we're done. */
-    if (image_ticks_since_index(drv->image) >= prev_ticks_since_index)
+    if (rd_ticks_since_index(drv->image) >= prev_ticks_since_index)
         return;
 
     /* We crossed the index mark: Synchronise index pulse to the bitstream. */
@@ -647,7 +697,7 @@ static void IRQ_rdata_dma(void)
     for (i = dmacons; i != dma_rd->prod; i = (i+1) & buf_mask)
         ticks += dma_rd->buf[i] + 1;
     /* Subtract current flux offset beyond the index. */
-    ticks -= image_ticks_since_index(drv->image);
+    ticks -= rd_ticks_since_index(drv->image);
     /* Calculate deadline for index timer. */
     ticks /= SAMPLECLK_MHZ/TIME_MHZ;
     timer_set(&index.timer, now + ticks);
@@ -663,6 +713,9 @@ static void IRQ_wdata_dma(void)
     unsigned int bc_bufmask = (image->bufs.write_bc.len / 4) - 1;
     int curr, cell = image->write_bc_ticks;
     struct write *write = NULL;
+#if TARGET == TARGET_shugart
+    uint32_t bc_prev;
+#endif
 
     /* Clear DMA peripheral interrupts. */
     dma1->ifcr = DMA_IFCR_CGIF(dma_wdata_ch);
@@ -670,6 +723,11 @@ static void IRQ_wdata_dma(void)
     /* If we happen to be called in the wrong state, just bail. */
     if (dma_wr->state == DMA_inactive)
         return;
+
+#if TARGET == TARGET_shugart
+    if (bg.on && (dma_rd->state == DMA_stopping))
+        dma_rd_reset(&drive);
+#endif
 
     /* Find out where the DMA engine's producer index has got to. */
     prod = ARRAY_SIZE(dma_wr->buf) - dma_wdata.cndtr;
@@ -685,6 +743,10 @@ static void IRQ_wdata_dma(void)
     prev = dma_wr->prev_sample;
     bc_prod = image->bufs.write_bc.prod;
     bc_dat = image->write_bc_window;
+#if TARGET == TARGET_shugart
+    if (bg.on && !bg.wr_open && (dma_wr->cons != prod))
+        bg_write_open(get_write(image, image->wr_bc));
+#endif
     for (cons = dma_wr->cons; cons != prod; cons = (cons+1) & buf_mask) {
         next = dma_wr->buf[cons];
         curr = (int16_t)(next - prev) - (cell >> 1);
@@ -693,6 +755,9 @@ static void IRQ_wdata_dma(void)
             continue;
         }
         prev = next;
+#if TARGET == TARGET_shugart
+        bc_prev = bc_prod;
+#endif
         while ((curr -= cell) > 0) {
             bc_dat <<= 1;
             bc_prod++;
@@ -703,6 +768,10 @@ static void IRQ_wdata_dma(void)
         prev -= curr >> 2; /* de-jitter/precomp: carry 1/4 of phase error */
         bc_dat = (bc_dat << 1) | 1;
         bc_prod++;
+#if TARGET == TARGET_shugart
+        if (bg.on)
+            bg_write_cells(bc_dat, bc_prod - bc_prev);
+#endif
         switch (sync) {
         case SYNC_fm:
             /* FM clock sync clock byte is 0xc7. Check for:
@@ -739,6 +808,13 @@ static void IRQ_wdata_dma(void)
     image->bufs.write_bc.prod = bc_prod;
     dma_wr->cons = cons;
     dma_wr->prev_sample = prev;
+
+#if TARGET == TARGET_shugart
+    if (write != NULL)
+        bg.wr_open = FALSE;
+    if ((image->wr_bc == image->wr_prod) && (dma_wr->state == DMA_stopping))
+        bg_read_restart();
+#endif
 }
 
 /*

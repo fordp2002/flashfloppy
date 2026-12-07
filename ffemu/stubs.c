@@ -275,7 +275,7 @@ static const struct emu_named track_change_names[] = {
 };
 static const struct emu_named write_drain_names[] = {
     { "instant", WDRAIN_instant }, { "realtime", WDRAIN_realtime },
-    { "eot", WDRAIN_eot }
+    { "eot", WDRAIN_eot }, { "background", WDRAIN_background }
 };
 static const struct emu_named image_on_startup_names[] = {
     { "last", IMGS_last }, { "static", IMGS_static }, { "init", IMGS_init }

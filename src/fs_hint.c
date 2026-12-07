@@ -10,7 +10,7 @@
  * See the file COPYING for more details, or visit <http://unlicense.org>.
  */
 
-/* The hints of FatFS's codes 1 to 19, then of FlashFloppy's own, 30 to 35:
+/* The hints of FatFS's codes 1 to 19, then of FlashFloppy's own, 30 to 36:
  * 12 characters at most, so that the code, a blank and the hint fit a row
  * of 16 columns; none for a code that cannot occur. */
 static const char hints[] =
@@ -19,7 +19,7 @@ static const char hints[] =
     "Disk changed\0" "Write prot.\0" "Internal\0" "Internal\0"
     "Not FAT disk\0" "\0" "\0" "\0" "No memory\0" "\0" "Internal\0"
     "Disk full\0" "Bad image\0" "Bad HXCSDFE\0" "Bad IMAGE_A\0"
-    "No images\0" "Too nested";
+    "No images\0" "Too nested\0" "Low RAM";
 
 const char *fresult_hint(FRESULT fr)
 {
@@ -27,7 +27,7 @@ const char *fresult_hint(FRESULT fr)
     int n = (fr < FR_DISK_FULL) ? fr - 1 : fr - FR_DISK_FULL + 19;
 
     if ((fr == FR_OK) || ((fr > FR_INVALID_PARAMETER) && (fr < FR_DISK_FULL))
-        || (fr > FR_PATH_TOO_DEEP))
+        || (fr > FR_LOW_RAM))
         return "";
     while (n--)
         p += strlen(p) + 1;

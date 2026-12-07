@@ -1552,6 +1552,7 @@ static const struct image_handler raw_image_handler = {
     .setup_track = raw_setup_track,
     .read_track = raw_read_track,
     .rdata_flux = bc_rdata_flux,
+    .get_cells = bc_get_cells,
     .write_track = raw_write_track,
 };
 
@@ -1560,6 +1561,7 @@ static const struct image_handler raw_extend_image_handler = {
     .setup_track = raw_setup_track,
     .read_track = raw_read_track,
     .rdata_flux = bc_rdata_flux,
+    .get_cells = bc_get_cells,
     .write_track = raw_write_track,
 };
 
@@ -1567,6 +1569,7 @@ static const struct image_handler xdf_image_handler = {
     .setup_track = xdf_setup_track,
     .read_track = raw_read_track,
     .rdata_flux = bc_rdata_flux,
+    .get_cells = bc_get_cells,
     .write_track = raw_write_track,
 };
 

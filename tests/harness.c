@@ -273,6 +273,7 @@ static DRESULT drive_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count)
         return (pdrv || other_read(buff, sector, count)) ? RES_ERROR : RES_OK;
     if (pdrv || (sector + count > DRIVE_SECS))
         return RES_PARERR;
+    board_run_us(stick_read_us);
     memcpy(buff, &drive[sector * SECSZ], count * SECSZ);
     return RES_OK;
 }
@@ -284,6 +285,7 @@ static DRESULT drive_write(
         return RES_WRPRT;
     if (pdrv || (sector + count > DRIVE_SECS))
         return RES_PARERR;
+    board_run_us(stick_write_us);
     memcpy(&drive[sector * SECSZ], buff, count * SECSZ);
     return RES_OK;
 }

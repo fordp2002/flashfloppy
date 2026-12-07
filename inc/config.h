@@ -162,6 +162,7 @@ struct packed ff_cfg {
 #define WDRAIN_instant  0
 #define WDRAIN_realtime 1
 #define WDRAIN_eot      2
+#define WDRAIN_background 3 /* realtime, and readable meanwhile */
     uint8_t write_drain;
     uint8_t max_cyl;
     uint16_t osd_display_order;

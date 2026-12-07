@@ -92,6 +92,16 @@ extern void (*clock_hook)(time_t now);
 /* Moves the clock on in steps of 0.1 ms, each firing the timers due and
  * running the pending interrupts. */
 void clock_run_ms(unsigned int ms);
+/* Moves the clock on in steps of 10 us, as above: what happens on the board
+ * while the main loop is busy. */
+void board_run_us(unsigned int us);
+/* Called at each of those steps, between interrupts: the host's side of the
+ * floppy interface. */
+extern void (*board_hook)(void);
+/* How long the main loop waits for each write to the USB drive. */
+extern unsigned int stick_write_us;
+/* And for each read. */
+extern unsigned int stick_read_us;
 /* Runs the pending interrupts that are enabled; raises one first. */
 void irqs_run(void);
 void irq_raise(unsigned int x);
@@ -103,9 +113,17 @@ void floppy_boot(void);
 /* Inserts a file of the drive into the floppy code: the disk passes its
  * index now, and every 200 ms after. */
 void floppy_insert_image(const char *name);
+/* Inserts the file mounted last: the error that came of it, or FR_OK. */
+FRESULT floppy_try_insert(void);
 /* The head at cylinder @cyl as the floppy code counts them, in half tracks
  * for an Apple2 host, and side @head selected. */
 void floppy_head(unsigned int cyl, unsigned int head);
+/* One pass of the floppy code's main loop, the clock left alone. */
+void floppy_main_loop(void);
+/* The ring of 1024 samples that the floppy code gave DMA1's channel @ch. */
+uint16_t *dma_ring(unsigned int ch);
+/* The host turns WGATE on or off. */
+void wgate_set(bool_t on);
 /* The host writes @nr_cells bit cells, MSB first, from @start ticks of the
  * WDATA timer past the index: WGATE asserted there, a flux reversal on WDATA
  * for each 1, @ticks a cell and each up to @jitter ticks early or late, and

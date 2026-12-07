@@ -23,7 +23,7 @@ TEST(util_fresult_hint)
     FRESULT fr;
     bool_t occurs;
 
-    for (fr = FR_OK; fr <= FR_PATH_TOO_DEEP; fr++) {
+    for (fr = FR_OK; fr <= FR_LOW_RAM; fr++) {
         occurs = ((fr >= FR_DISK_ERR) && (fr <= FR_NO_FILESYSTEM))
             || (fr == FR_NOT_ENOUGH_CORE) || (fr == FR_INVALID_PARAMETER)
             || (fr >= FR_DISK_FULL);
@@ -32,7 +32,7 @@ TEST(util_fresult_hint)
     }
     CHECK_STR(fresult_hint(FR_BAD_IMAGE), "Bad image");
     CHECK_STR(fresult_hint(FR_NO_FILESYSTEM), "Not FAT disk");
-    CHECK_STR(fresult_hint(FR_PATH_TOO_DEEP + 1), "");
+    CHECK_STR(fresult_hint(FR_LOW_RAM + 1), "");
 }
 
 TEST(util_snprintf)

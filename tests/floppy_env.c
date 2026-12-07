@@ -199,6 +199,24 @@ void irqs_run(void)
     }
 }
 
+void (*board_hook)(void);
+unsigned int stick_write_us, stick_read_us;
+
+void board_run_us(unsigned int us)
+{
+    time_t end = now + time_us(us);
+    while (time_diff(now, end) > 0) {
+        clock_set(now + time_us(10));
+        timers_run();
+        if (board_hook != NULL)
+            (*board_hook)();
+        irqs_run();
+        /* Again, for a timer that they started to start now. */
+        if (board_hook != NULL)
+            (*board_hook)();
+    }
+}
+
 void clock_run_ms(unsigned int ms)
 {
     unsigned int i;
@@ -220,6 +238,9 @@ void board_reset(void)
         timer_cancel(t);
     irq_enabled = irq_pending = 0;
     clock_hook = NULL;
+    board_hook = NULL;
+    stick_write_us = stick_read_us = 0;
+    ram_kb = 64;
     now = 0;
     memset(emu_gpio, 0, sizeof(emu_gpio));
     memset(&emu_afio, 0, sizeof(emu_afio));
@@ -280,10 +301,11 @@ void speaker_pulse(void)
     nr_speaker_pulses++;
 }
 
-/* About the RAM that an STM32F105 of 64 KB leaves above the firmware's data
- * and stacks. */
-static uint8_t arena[55*1024] aligned(32);
+/* About the RAM that the firmware's data and stacks leave: 55 KB of an
+ * STM32F105's 64, or of an AT32F435's 384 when a test sets ram_kb. */
+static uint8_t arena[375*1024] aligned(32);
 static uint32_t arena_used;
+#define ARENA_SIZE ((ram_kb - 9) * 1024)
 
 void arena_init(void)
 {
@@ -294,16 +316,15 @@ void *arena_alloc(uint32_t sz)
 {
     void *p = &arena[arena_used];
     sz = (sz + 31) & ~31u;
-    if (sz > sizeof(arena) - arena_used)
-        ft_abort(__FILE__, __LINE__, "arena of %u bytes full",
-                 (unsigned int)sizeof(arena));
+    if (sz > ARENA_SIZE - arena_used)
+        ft_abort(__FILE__, __LINE__, "arena of %u bytes full", ARENA_SIZE);
     arena_used += sz;
     return p;
 }
 
 uint32_t arena_avail(void)
 {
-    return sizeof(arena) - arena_used;
+    return ARENA_SIZE - arena_used;
 }
 
 /*
@@ -346,13 +367,18 @@ static int insert_fn(void *slot)
     return 0;
 }
 
+FRESULT floppy_try_insert(void)
+{
+    return F_call_cancellable(insert_fn, image_slot());
+}
+
 void floppy_insert_image(const char *name)
 {
     FRESULT fr;
 
     if ((fr = image_mount(name)) != FR_OK)
         ft_abort(__FILE__, __LINE__, "mounting %s gave %d", name, fr);
-    if ((fr = F_call_cancellable(insert_fn, image_slot())) != FR_OK)
+    if ((fr = floppy_try_insert()) != FR_OK)
         ft_abort(__FILE__, __LINE__, "inserting %s gave %d", name, fr);
     index_time = now;
 }
@@ -367,6 +393,28 @@ void floppy_head(unsigned int cyl, unsigned int head)
 static int handle_fn(void *arg)
 {
     return floppy_handle();
+}
+
+void floppy_main_loop(void)
+{
+    int rc = F_call_cancellable(handle_fn, NULL);
+    if (rc != 0)
+        ft_abort(__FILE__, __LINE__, "floppy_handle() gave %d", rc);
+}
+
+uint16_t *dma_ring(unsigned int ch)
+{
+    uintptr_t p = ((uintptr_t)arena & ~(uintptr_t)0xffffffffu)
+        | emu_dma[0].ch[ch-1].cmar;
+    if ((p < (uintptr_t)arena) || (p + 2048 > (uintptr_t)arena + sizeof(arena)))
+        ft_abort(__FILE__, __LINE__, "DMA ring outside the arena");
+    return (uint16_t *)p;
+}
+
+void wgate_set(bool_t on)
+{
+    pin_set(PB, WGATE_PIN, !on);
+    exti_raise(WGATE_PIN, WGATE_IRQ);
 }
 
 /* A pass of the main loop, then the clock 0.1 ms on. */

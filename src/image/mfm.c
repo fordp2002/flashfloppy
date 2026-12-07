@@ -143,6 +143,32 @@ out:
     return nr - todo;
 }
 
+uint32_t bc_get_cells(
+    struct image *im, uint8_t *trk, uint32_t pos, uint32_t nr)
+{
+    struct image_buf *bc = &im->bufs.read_bc;
+    const uint8_t *bc_b = bc->p;
+    uint32_t bc_c = bc->cons, bc_mask = bc->len - 1;
+    uint32_t todo, n, s, d;
+    uint8_t x, mask;
+
+    todo = nr = min(nr, bc->prod - bc_c);
+    while (todo) {
+        s = bc_c % 8;
+        d = pos % 8;
+        n = min(8 - max(s, d), todo);
+        mask = (uint8_t)(0xff << (8 - n)) >> d;
+        x = (uint8_t)(bc_b[(bc_c / 8) & bc_mask] << s) >> d;
+        trk[pos / 8] = (trk[pos / 8] & ~mask) | (x & mask);
+        bc_c += n;
+        pos += n;
+        todo -= n;
+    }
+
+    bc->cons = bc_c;
+    return nr;
+}
+
 /*
  * Local variables:
  * mode: C

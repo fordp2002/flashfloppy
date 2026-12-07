@@ -376,6 +376,17 @@ uint16_t image_rdata_flux(struct image *im, uint16_t *tbuf, uint16_t nr)
     return im->track_handler->rdata_flux(im, tbuf, nr);
 }
 
+bool_t image_has_cells(struct image *im)
+{
+    return im->track_handler->get_cells != NULL;
+}
+
+uint32_t image_get_cells(
+    struct image *im, uint8_t *trk, uint32_t pos, uint32_t nr)
+{
+    return im->track_handler->get_cells(im, trk, pos, nr);
+}
+
 bool_t image_write_track(struct image *im)
 {
     return im->track_handler->write_track(im);

@@ -4,6 +4,12 @@ VER := $(shell git rev-parse --short HEAD)
 
 export FW_VER := $(VER)
 
+# Direct Access reports "FF-<version>" in 11 characters. A version that does
+# not fit could not be told from another, so it is not built.
+ifneq ($(shell printf %s '$(VER)' | cut -c9-),)
+$(error Version "$(VER)" is too long: 8 characters at most, as in 3.44-d4)
+endif
+
 ifndef PYTHON
 PYTHON := $(firstword $(foreach p,python3 python py,$(if \
 	    $(shell command -v $(p) 2>/dev/null),$(p))))

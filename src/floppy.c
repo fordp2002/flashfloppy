@@ -202,6 +202,7 @@ void floppy_cancel(void)
     timer_cancel(&index.timer);
     barrier(); /* cancel index.timer /then/ clear dma rings */
     dma_rd = dma_wr = NULL;
+    bg_off();
     barrier(); /* /then/ clear soft state */
     drv->index_suppressed = FALSE;
     drv->image = image = NULL;
@@ -383,7 +384,7 @@ static void floppy_sync_flux(void)
     nr_to_cons = (dma_rd->cons - dma_rd->prod - 1) & buf_mask;
     nr = min(nr_to_wrap, nr_to_cons);
     if (nr) {
-        dma_rd->prod += image_rdata_flux(
+        dma_rd->prod += rd_flux(
             drv->image, &dma_rd->buf[dma_rd->prod], nr);
         dma_rd->prod &= buf_mask;
     }
@@ -442,7 +443,7 @@ static void floppy_sync_flux(void)
 
         /* If we crossed the index mark while filling the DMA buffer then we
          * need to set up the index pulse (usually done by IRQ_rdata_dma). */
-        if (image_ticks_since_index(drv->image) < sampleclk_stk(sync_pos)) {
+        if (rd_ticks_since_index(drv->image) < sampleclk_stk(sync_pos)) {
 
             /* Sum all flux timings in the DMA buffer. */
             const uint16_t buf_mask = ARRAY_SIZE(dma_rd->buf) - 1;
@@ -451,7 +452,7 @@ static void floppy_sync_flux(void)
                 ticks += dma_rd->buf[i] + 1;
 
             /* Subtract current flux offset beyond the index. */
-            ticks -= image_ticks_since_index(drv->image);
+            ticks -= rd_ticks_since_index(drv->image);
 
             /* Calculate deadline for index timer. */
             ticks /= SAMPLECLK_MHZ/TIME_MHZ;
@@ -467,13 +468,33 @@ static void floppy_sync_flux(void)
     rdata_start();
 }
 
+/* Make a stopped read stream ready to start again. With a background track
+ * buffer the WDATA IRQ does this too. */
+static void dma_rd_reset(struct drive *drv)
+{
+    uint32_t oldpri = IRQ_save(WDATA_IRQ_PRI);
+
+    if (dma_rd->state == DMA_stopping) {
+        dma_rd->state = DMA_inactive;
+        /* Reinitialise the circular buffer to empty. */
+        dma_rd->cons = dma_rd->prod =
+            ARRAY_SIZE(dma_rd->buf) - dma_rdata.cndtr;
+        /* Free-running index timer. */
+        timer_cancel(&index.timer);
+        timer_set(&index.timer, index.prev_time + drv->image->stk_per_rev);
+    }
+
+    IRQ_restore(oldpri);
+}
+
 static bool_t dma_rd_handle(struct drive *drv)
 {
     switch (dma_rd->state) {
 
     case DMA_inactive: {
         struct image *im = drv->image;
-        time_t index_time, read_start_pos;
+        time_t index_time, read_start_pos, step_start;
+        bool_t writing;
         unsigned int track;
         /* Allow 10ms from current rotational position to load new track */
         int32_t delay = time_ms(10);
@@ -488,6 +509,16 @@ static bool_t dma_rd_handle(struct drive *drv)
         barrier(); /* check STEP_settling /then/ check STEP_active */
         if (drv->step.state & STEP_active)
             break;
+        /* From here on the background track buffer is ours to load, unless a
+         * write has just made use of it. */
+        IRQ_global_disable();
+        writing = bg.on && (dma_wr->state != DMA_inactive);
+        if (!writing && (dma_rd->state == DMA_inactive))
+            bg_off();
+        IRQ_global_enable();
+        if (writing || (dma_rd->state != DMA_inactive))
+            break;
+        step_start = drv->step.start;
         /* Work out where in new track to start reading data from. */
         index_time = index.prev_time;
         read_start_pos = drv->index_suppressed
@@ -504,6 +535,7 @@ static bool_t dma_rd_handle(struct drive *drv)
         }
         if (image_setup_track(im, track, &read_start_pos))
             return TRUE;
+        bg_load_start(im, track, step_start);
         prefetch_start_time = time_now();
         read_start_pos /= SAMPLECLK_MHZ/STK_MHZ;
         sync_pos = read_start_pos;
@@ -532,13 +564,7 @@ static bool_t dma_rd_handle(struct drive *drv)
         break;
 
     case DMA_stopping:
-        dma_rd->state = DMA_inactive;
-        /* Reinitialise the circular buffer to empty. */
-        dma_rd->cons = dma_rd->prod =
-            ARRAY_SIZE(dma_rd->buf) - dma_rdata.cndtr;
-        /* Free-running index timer. */
-        timer_cancel(&index.timer);
-        timer_set(&index.timer, index.prev_time + drv->image->stk_per_rev);
+        dma_rd_reset(drv);
         break;
     }
 

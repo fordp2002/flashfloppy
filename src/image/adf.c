@@ -345,6 +345,7 @@ static const struct image_handler adf_image_handler = {
     .setup_track = adf_setup_track,
     .read_track = adf_read_track,
     .rdata_flux = bc_rdata_flux,
+    .get_cells = bc_get_cells,
     .write_track = adf_write_track,
 };
 

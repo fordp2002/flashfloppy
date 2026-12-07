@@ -174,6 +174,11 @@ struct image_bufs {
     struct image_buf read_data;
 };
 
+/* Writes waiting for mass storage: a power of two. */
+#ifndef NR_WRITES
+#define NR_WRITES ((MCU == MCU_at32f435) ? 32 : 8)
+#endif
+
 struct image {
     /* Handler for currently-selected type of disk image. */
     const struct image_handler *disk_handler;
@@ -196,7 +201,7 @@ struct image {
         uint32_t bc_end; /* Final bitcell buffer index */
         uint16_t dma_end; /* Final DMA buffer index */
         uint16_t track; /* Track written to */
-    } write[8];
+    } write[NR_WRITES];
     uint16_t wr_cons, wr_bc, wr_prod;
 
     /* Info about current track. */
@@ -236,6 +241,10 @@ struct image_handler {
     bool_t (*read_track)(struct image *im);
     uint16_t (*rdata_flux)(struct image *im, uint16_t *tbuf, uint16_t nr);
     bool_t (*write_track)(struct image *im);
+    /* Optional. Moves up to @nr bitcells of the read stream to position @pos
+     * of @trk, MSB first. Returns how many there were. */
+    uint32_t (*get_cells)(
+        struct image *im, uint8_t *trk, uint32_t pos, uint32_t nr);
 };
 
 /* Opens an image and returns the handler that serves it, or NULL. */
@@ -282,6 +291,14 @@ bool_t image_read_track(struct image *im);
 /* Generate flux timings for the RDATA timer and output pin. */
 uint16_t image_rdata_flux(struct image *im, uint16_t *tbuf, uint16_t nr);
 uint16_t bc_rdata_flux(struct image *im, uint16_t *tbuf, uint16_t nr);
+
+/* Instead of flux timings: move the read stream's bitcells to a buffer of the
+ * whole track. Not every track's handler can. */
+bool_t image_has_cells(struct image *im);
+uint32_t image_get_cells(
+    struct image *im, uint8_t *trk, uint32_t pos, uint32_t nr);
+uint32_t bc_get_cells(
+    struct image *im, uint8_t *trk, uint32_t pos, uint32_t nr);
 
 /* Write track data from memory to mass storage. Returns TRUE if processing
  * was completed for the write at the tail of the pipeline. */
