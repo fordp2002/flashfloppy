@@ -359,6 +359,7 @@ bool_t image_setup_track(
 #endif
 
     im->track_handler = h;
+    im->unsure_bc = 0;
     h->setup_track(im, track, start_pos);
 
     print_image_info(im);

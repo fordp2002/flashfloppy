@@ -19,7 +19,7 @@
 static struct {
     /* The read stream of the current track comes from this buffer. */
     bool_t on;
-    /* BG_loading -> BG_ready: by the main loop, with the revolution complete.
+    /* BG_loading -> BG_ready: by the main loop, with the track complete.
      * BG_loading -> BG_off: by a write that the buffer cannot take. */
 #define BG_off     0
 #define BG_loading 1
@@ -33,7 +33,7 @@ static struct {
     uint32_t tracklen_bc, ticks_per_cell;
 
     /* Loading: where the next cells go, and how many there are. */
-    uint32_t load_bc;
+    uint32_t load_bc, nr_to_load;
     volatile uint32_t nr_loaded;
 
     /* Read stream: as the fields of struct image, which writes make use of. */
@@ -89,6 +89,11 @@ static void bg_load_start(struct image *im, uint16_t track, time_t step_start)
     bg.cur_ticks = im->cur_bc * im->ticks_per_cell;
     bg.ticks_since_flux = 0;
     bg.nr_loaded = bg.nr_read = 0;
+    /* One revolution, and then again what the stream may have begun with
+     * wrongly, or it would stay wrong until the next load. The first bitcells
+     * are always among that: MFM clocks depend on the data before them. */
+    bg.nr_to_load = bg.tracklen_bc
+        + min(max_t(uint32_t, im->unsure_bc, 16), bg.tracklen_bc);
     bg.on = TRUE;
     barrier();
     bg.state = BG_loading;
@@ -105,13 +110,13 @@ static bool_t bg_load(struct image *im)
     image_read_track(im);
     nr = image_get_cells(im, (uint8_t *)bg.cells, bg.load_bc,
                          min(bg.tracklen_bc - bg.load_bc,
-                             bg.tracklen_bc - bg.nr_loaded));
+                             bg.nr_to_load - bg.nr_loaded));
     bg.load_bc += nr;
     if (bg.load_bc == bg.tracklen_bc)
         bg.load_bc = 0;
     barrier(); /* cells /then/ count */
     bg.nr_loaded += nr;
-    if (bg.nr_loaded == bg.tracklen_bc)
+    if (bg.nr_loaded == bg.nr_to_load)
         cmpxchg(&bg.state, BG_loading, BG_ready);
 
     return nr != 0;

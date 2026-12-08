@@ -1684,7 +1684,8 @@ static uint32_t calc_start_pos(struct image *im)
     /* Best-effort initialisation of data CRC in case we start within a
      * sector's first data chunk. If we start within a subsequent chunk, or
      * within the data CRC field itself, then we are resigned to getting the
-     * data CRC (harmlessly) wrong. */
+     * data CRC wrong: harmlessly, as a host needs the sector from its start,
+     * but unsure_bc tells those who keep the bitcells. */
     im->img.crc = (im->sync == SYNC_fm) ? FM_DAM_CRC : MFM_DAM_CRC;
 
     im->img.trk_sec = im->img.rd_sec_pos = im->img.decode_data_pos = 0;
@@ -1717,6 +1718,11 @@ static uint32_t calc_start_pos(struct image *im)
                     /* Data or Post Data */
                     decode_off -= im->img.dam_sz_pre;
                     im->img.decode_pos++;
+                    /* Up to the CRC and the clock bit that follows it. */
+                    if ((decode_off >= min_t(uint32_t, CHUNK_SIZE,
+                                             sec_sz(sec->n)))
+                        && (decode_off < sec_sz(sec->n) + 3))
+                        im->unsure_bc = (sec_sz(sec->n) + 3 - decode_off) * 16;
                     if (decode_off < sec_sz(sec->n)) {
                         /* Data */
                         im->img.rd_sec_pos = decode_off / CHUNK_SIZE;

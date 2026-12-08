@@ -434,6 +434,8 @@ static FRESULT mount(const char *name, bool_t fast_seek)
     }
 
     memset(im, 0, sizeof(*im));
+    /* The first MFM clock of a stream follows from what is in here. */
+    memset(ring, 0, sizeof(ring));
     im->bufs.write_bc.p = ring;
     im->bufs.write_bc.len = sizeof(ring);
     im->bufs.read_bc.p = ring + sizeof(ring)/2;

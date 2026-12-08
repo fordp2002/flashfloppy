@@ -55,6 +55,11 @@ static struct {
     uint64_t index[64];
     unsigned int nr_index;
     bool_t index_on;
+    uint64_t last_index;
+    /* Cells as they come, of @cap_cell sixteenths of a sample clock. */
+    uint8_t *cap;
+    uint32_t cap_cell, cap_nr, cap_max;
+    int64_t cap_frac;
 } h;
 
 static void decoder_reset(void)
@@ -154,6 +159,18 @@ static void rdata_pulse(uint64_t t)
     decoder_cell(1, t);
 }
 
+static void capture_pulse(unsigned int ticks)
+{
+    unsigned int n;
+
+    h.cap_frac += ticks * 16;
+    n = (h.cap_frac + h.cap_cell/2) / h.cap_cell;
+    h.cap_frac -= (int64_t)n * h.cap_cell;
+    h.cap_nr += n;
+    if (h.cap_nr <= h.cap_max)
+        h.cap[(h.cap_nr-1)/8] |= 0x80 >> ((h.cap_nr-1)%8);
+}
+
 /* A DMA channel takes or gives a sample: half and full ring interrupt. */
 static unsigned int dma_step(unsigned int ch, unsigned int irq)
 {
@@ -180,7 +197,10 @@ static void rdata_run(uint64_t now)
         h.rd_next = now + tim->arr + 1;
     }
     while (h.rd_next <= now) {
-        rdata_pulse(h.rd_next);
+        if (h.cap)
+            capture_pulse(tim->arr + 1);
+        else
+            rdata_pulse(h.rd_next);
         tim->arr = dma_ring(3)[dma_step(3, DMA1_CH3_IRQ)];
         h.rd_next += tim->arr + 1;
     }
@@ -225,8 +245,11 @@ static void controller(void)
 
     rdata_run(now);
     wdata_run(now);
-    if (index && !h.index_on && (h.nr_index < ARRAY_SIZE(h.index)))
-        h.index[h.nr_index++] = now;
+    if (index && !h.index_on) {
+        h.last_index = now;
+        if (h.nr_index < ARRAY_SIZE(h.index))
+            h.index[h.nr_index++] = now;
+    }
     h.index_on = index;
 }
 
@@ -538,6 +561,128 @@ TEST(background_write_while_loading)
         }
         CHECK_EQ(h.nr_wrong, 0);
         CHECK(!log_has("underrun"));
+        floppy_cancel();
+    }
+}
+
+/* Every cell of a track as it is read again and again, wherever on the track
+ * the head was when loading began: the first cells of a stream that starts
+ * within a sector can differ from the next revolution's, its CRC above all. */
+static uint32_t make_dsk(uint8_t *p)
+{
+    unsigned int c, i, sz = 256 + 4*2048;
+    uint8_t *t;
+
+    memset(p, 0, 256 + 4*sz);
+    memcpy(p, "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+    p[48] = 4;
+    p[49] = 1;
+    p[50] = sz & 0xff;
+    p[51] = sz >> 8;
+    for (c = 0; c < 4; c++) {
+        t = &p[256 + c*sz];
+        memcpy(t, "Track-Info\r\n", 12);
+        t[16] = c;
+        t[20] = 4; /* 2048-byte sectors */
+        t[21] = 4 - 1; /* three to a track */
+        t[22] = 40;
+        t[23] = 0xe5;
+        for (i = 0; i < 3; i++) {
+            t[24+i*8] = c;
+            t[26+i*8] = 1+i;
+            t[27+i*8] = 4;
+        }
+        for (i = 256; i < sz; i++)
+            t[i] = i * 13 + (i >> 8) * 7 + c;
+    }
+    return 256 + 4*sz;
+}
+
+TEST(background_load_from_anywhere)
+{
+    static const struct {
+        const char *name;
+        uint32_t len;
+        unsigned int from_us, step_us, nr; /* where in a turn to step */
+    } f[] = {
+        { "T.SSD", CYLS*SECS*SZ, 7300, 30, 12 }, /* about a CRC */
+        { "T.IMG", 720*1024, 10900, 15, 16 },
+        { "T.XDF", 1840*1024, 0, 5010, 40 }, /* sectors of up to 8K */
+        { "T.DSK", 0, 0, 5010, 40 },
+        { "T.ADF", 880*1024, 0, 5010, 40 },
+    };
+    static const uint8_t xdf_bpb[] = { /* offset, value */
+        1, 254, 0x55, 0xaa, 0, 11, 0, 2, 0, 17, 224, 0, 0, 19, 0x60, 0x0e,
+        0, 22, 11, 0, 0, 24, 23, 0, 0, 26, 2, 0 };
+    static uint8_t ref[2][32768], cap[40000];
+    uint32_t nr_bc[2], cell[2], len, i, j;
+    struct track_info ti;
+    unsigned int k, n, cyl, wrong;
+    int off;
+
+    for (k = 0; k < ARRAY_SIZE(f); k++) {
+        for (i = 0; i < sizeof(back); i++)
+            back[i] = i * 13 + (i >> 8) * 7 + (i >> 16);
+        for (i = 0; i < sizeof(xdf_bpb); i += 4) /* an XDF cannot do without */
+            memcpy(&back[(xdf_bpb[i] << 8) | xdf_bpb[i+1]], &xdf_bpb[i+2], 2);
+        len = f[k].len ?: make_dsk(back);
+        drive_reset();
+        drive_add(f[k].name, back, len);
+        REQUIRE(image_mount(f[k].name) == FR_OK);
+        for (cyl = 0; cyl < 2; cyl++) {
+            nr_bc[cyl] = 8 * image_stream(cyl*2, ref[cyl], sizeof(ref[cyl]));
+            cell[cyl] = im->ticks_per_cell;
+        }
+        floppy_boot();
+        ram_kb = 384;
+        ff_cfg.write_drain = WDRAIN_background;
+        ff_cfg.track_change = TRKCHG_realtime;
+        ff_cfg.index_suppression = FALSE;
+        memset(&h, 0, sizeof(h));
+        floppy_insert_image(f[k].name);
+        board_hook = controller;
+        run_us(450000);
+        for (n = wrong = 0; n < f[k].nr; n++) {
+            uint64_t at = (uint64_t)(f[k].from_us + n*f[k].step_us)
+                * SAMPLECLK_MHZ;
+            uint64_t last = h.last_index;
+            /* Step at this point of the revolution. */
+            while (h.last_index == last)
+                run_us(10);
+            while (SMP(time_now()) - h.last_index < at)
+                run_us(10);
+            step(!(n & 1));
+            cyl = !(n & 1);
+            /* The second revolution from there, from the index. */
+            run_us(230000);
+            floppy_get_track(&ti);
+            REQUIRE(ti.cyl == cyl);
+            last = h.last_index;
+            while (h.last_index == last)
+                run_us(10);
+            memset(cap, 0, sizeof(cap));
+            h.cap_cell = cell[cyl];
+            h.cap_frac = h.cap_nr = 0;
+            h.cap_max = nr_bc[cyl];
+            h.cap = cap;
+            while (h.cap_nr < h.cap_max)
+                run_us(10);
+            h.cap = NULL;
+            /* It began within a few cells of the index. */
+            for (off = -64; off < 64; off++) {
+                for (i = 100; i < nr_bc[cyl]-100; i++) {
+                    j = (i + off + nr_bc[cyl]) % nr_bc[cyl];
+                    if (bit_get(cap, i) != bit_get(ref[cyl], j))
+                        break;
+                }
+                if (i == nr_bc[cyl]-100)
+                    break;
+            }
+            wrong += off == 64;
+        }
+        if (wrong)
+            ft_fail(__FILE__, __LINE__, "%s: %u of %u loads gave a wrong track",
+                    f[k].name, wrong, n);
         floppy_cancel();
     }
 }
