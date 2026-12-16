@@ -171,6 +171,10 @@ static void capture_pulse(unsigned int ticks)
         h.cap[(h.cap_nr-1)/8] |= 0x80 >> ((h.cap_nr-1)%8);
 }
 
+/* The count of a DMA channel stays at 0 from the end of its ring to the next
+ * sample, in place of reloading at once. */
+static bool_t dma_reloads_late;
+
 /* A DMA channel takes or gives a sample: half and full ring interrupt. */
 static unsigned int dma_step(unsigned int ch, unsigned int irq)
 {
@@ -178,6 +182,8 @@ static unsigned int dma_step(unsigned int ch, unsigned int irq)
     unsigned int i = (RING - *cndtr) % RING;
 
     *cndtr = RING - ((i + 1) % RING);
+    if (dma_reloads_late && (i == RING-1))
+        *cndtr = 0;
     if (((i + 1) % (RING/2)) == 0)
         emu_irqx_set_pending(irq);
     return i;
@@ -491,6 +497,40 @@ TEST(background_slow_usb_drive)
         CHECK_EQ(h.nr_wrong, 0);
         check_index();
         check_file();
+    }
+}
+
+/* The DMA count read as 0, before it reloads: that is the start of the ring.
+ * Taken as an index past its end, it left the WDATA IRQ in an endless loop,
+ * on an AT32F435 once in some thousands of sectors written. */
+TEST(background_dma_count_of_zero)
+{
+    unsigned int i, j;
+    for (i = 0; i < 2; i++) {
+        insert(i, 3);
+        dma_reloads_late = TRUE;
+        for (j = 0; j < 4; j++) {
+            new_data(0, 0, SECS);
+            start(TRUE, 0, 0, SECS, DATA(0, 0));
+            finish();
+        }
+        h.nr_done = 0;
+        start(FALSE, 0, 0, SECS, DATA(0, 0));
+        finish();
+        dma_reloads_late = FALSE;
+        CHECK_EQ(h.nr_done, SECS);
+        CHECK_EQ(h.nr_wrong, 0);
+        check_index();
+        if (!is_hfe) {
+            check_file();
+        } else {
+            /* HFE writes start at a whole byte, and a track written again not
+             * always at the same one, so its cells are not compared. */
+            wait_saved();
+            CHECK(!log_has("Missed write"));
+            CHECK(!log_has("underrun"));
+            floppy_cancel();
+        }
     }
 }
 
