@@ -634,7 +634,7 @@ bool_t floppy_handle(void)
             ? dma_rd_handle : dma_wr_handle)(drv);
 }
 
-static void IRQ_rdata_dma(void)
+static void rdata_refill(void)
 {
     const uint16_t buf_mask = ARRAY_SIZE(dma_rd->buf) - 1;
     uint32_t prev_ticks_since_index, ticks, i;
@@ -710,6 +710,23 @@ static void IRQ_rdata_dma(void)
     /* Calculate deadline for index timer. */
     ticks /= SAMPLECLK_MHZ/TIME_MHZ;
     timer_set(&index.timer, now + ticks);
+}
+
+static void IRQ_rdata_dma(void)
+{
+#if TARGET == TARGET_shugart
+    /* With the track in RAM it is IRQ_wdata_dma() that empties the RDATA ring
+     * when a write begins. It must not do so in the middle of a refill, which
+     * would then go on with where the ring was before: samples of the old
+     * stream would be left in the empty ring, or put beyond its end. */
+    if (bg.on) {
+        uint32_t oldpri = IRQ_save(WDATA_IRQ_PRI);
+        rdata_refill();
+        IRQ_restore(oldpri);
+        return;
+    }
+#endif
+    rdata_refill();
 }
 
 static void IRQ_wdata_dma(void)
