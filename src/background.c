@@ -42,7 +42,8 @@ static struct {
 
     /* Write stream. */
     bool_t wr_open;
-    uint32_t wr_bc;
+    uint32_t wr_bc, wr_start_bc;
+    uint32_t wr_nr, wr_ticks; /* cells so far, and SAMPLECLK ticks they took */
 } bg;
 
 static bool_t bg_wanted(void)
@@ -179,6 +180,40 @@ static bool_t bg_on_track(uint16_t track)
         && !(drive.step.state & STEP_active);
 }
 
+/* WDATA IRQ: A write of a data field alone does not say which sector it is
+ * for. The ID that the host has read does: it is in the buffer, just before
+ * the write. It may not be where the image's own track has it, as the host may
+ * have written the whole track before, in an order of its own. */
+static void bg_find_idam(struct write *write)
+{
+    /* The longest gap 2 and sync (ED: 41+12 bytes), the ID, and some more:
+     * less than from the ID before that. */
+    const uint32_t nr = 80*16;
+    const bool_t fm = (image->sync == SYNC_fm);
+    uint8_t id[10] = { 0xa1, 0xa1, 0xa1, 0xfe };
+    uint32_t i, x, bc, window = 0, todo = 0;
+
+    bc = bg.wr_bc + ((bg.wr_bc < nr) ? bg.tracklen_bc : 0) - nr;
+    x = be32toh(bg.cells[bc / 32]) << (bc % 32);
+    for (i = 0; i < nr; i++) {
+        window = (window << 1) | (x >> 31);
+        x <<= 1;
+        if (++bc == bg.tracklen_bc)
+            bc = 0;
+        if (!(bc % 32))
+            x = be32toh(bg.cells[bc / 32]);
+        if (window == (fm ? 0xaaaaf57e : 0x44895554)) {
+            todo = 6*16;
+        } else if (todo && !(--todo % 16)) {
+            id[9 - todo/16] = mfmtobin(htobe16(window));
+            if (!todo && !crc16_ccitt(fm ? &id[3] : id, fm ? 7 : 10, 0xffff)) {
+                write->idam_r = id[6];
+                write->has_idam = TRUE;
+            }
+        }
+    }
+}
+
 /* WDATA IRQ: The first cells of a write are about to come. */
 static void bg_write_open(struct write *write)
 {
@@ -190,19 +225,59 @@ static void bg_write_open(struct write *write)
     bg.wr_bc = (write->start * 16) / bg.ticks_per_cell;
     if (bg.wr_bc >= bg.tracklen_bc)
         bg.wr_bc = 0;
+    bg.wr_start_bc = bg.wr_bc;
+    bg.wr_nr = bg.wr_ticks = 0;
+    if (image->sync != SYNC_none)
+        bg_find_idam(write);
     /* An image of raw cells takes the write from a whole byte. */
     if (image->sync == SYNC_none)
         bg.wr_bc &= ~7;
 }
 
+/* WDATA IRQ: A write has come to the end of the track, or has ended. If it has
+ * covered a whole revolution then the track now has as many cells as the host
+ * writes in that time, which can be a percent or two from the image's own: an
+ * Atari ST's 261 kbit/s, say, and no end of the track that is written over its
+ * beginning. Raw cells are kept as many as the image has. */
+static void bg_fit_track(void)
+{
+    const uint32_t rev = image->stk_per_rev * (SAMPLECLK_MHZ / STK_MHZ);
+    uint32_t ticks, diff, len, i;
+
+    if ((image->sync == SYNC_none) || (bg.wr_start_bc > bg.tracklen_bc / 32)
+        || (bg.wr_ticks < rev - rev / 16))
+        return;
+
+    ticks = (bg.wr_ticks * 16) / bg.wr_nr;
+    diff = (ticks > bg.ticks_per_cell)
+        ? ticks - bg.ticks_per_cell : bg.ticks_per_cell - ticks;
+    if ((diff < bg.ticks_per_cell / 512) || (diff > bg.ticks_per_cell / 16))
+        return;
+
+    len = ((rev * 16) / ticks) & ~31;
+    if ((len < bg.wr_start_bc + bg.wr_nr) && (ticks > bg.ticks_per_cell))
+        len = (bg.wr_start_bc + bg.wr_nr + 31) & ~31;
+    if (len > BG_TRACK_BYTES*8)
+        return;
+
+    /* The write may end before the new cells do: more of the same gap. */
+    for (i = bg.tracklen_bc / 32; i < len / 32; i++)
+        bg.cells[i] = bg.cells[i-1];
+    bg.tracklen_bc = len;
+    bg.ticks_per_cell = (rev * 16) / len;
+}
+
 /* WDATA IRQ: A write's next @nr cells, the low bits of @dat or, above those,
- * zeroes. */
-static void bg_write_cells(uint32_t dat, uint32_t nr)
+ * zeroes, and the @ticks that they took. */
+static void bg_write_cells(uint32_t dat, uint32_t nr, uint16_t ticks)
 {
     uint32_t y, n, mask, x, *p;
 
     if (bg.state != BG_ready)
         return;
+
+    bg.wr_nr += nr;
+    bg.wr_ticks += ticks;
 
     while (nr) {
         y = bg.wr_bc % 32;
@@ -216,8 +291,18 @@ static void bg_write_cells(uint32_t dat, uint32_t nr)
         *p = htobe32((be32toh(*p) & ~mask) | x);
         bg.wr_bc += n;
         if (bg.wr_bc == bg.tracklen_bc)
+            bg_fit_track();
+        if (bg.wr_bc == bg.tracklen_bc)
             bg.wr_bc = 0;
     }
+}
+
+/* WDATA IRQ: All cells of a write have come. */
+static void bg_write_close(void)
+{
+    if (bg.state == BG_ready)
+        bg_fit_track();
+    bg.wr_open = FALSE;
 }
 
 /* Is there room for the host to write once more? The read stream stays off

@@ -201,6 +201,9 @@ struct image {
         uint32_t bc_end; /* Final bitcell buffer index */
         uint16_t dma_end; /* Final DMA buffer index */
         uint16_t track; /* Track written to */
+        /* Sector ID (R) read just before the write, if that is known. */
+        bool_t has_idam;
+        uint8_t idam_r;
     } write[NR_WRITES];
     uint16_t wr_cons, wr_bc, wr_prod;
 

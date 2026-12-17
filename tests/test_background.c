@@ -18,7 +18,8 @@
 #define SECS 10
 #define SZ 256
 #define CELL 288 /* sample clocks in a 4 us FM cell */
-#define BYTE (16*CELL)
+#define MFM_CELL 144 /* and in a 2 us MFM cell */
+#define MAX_SZ 512
 #define SMP(t) ((uint64_t)(t) * (SAMPLECLK_MHZ / TIME_MHZ))
 #define MS(x) ((uint64_t)(x) * 1000 * SAMPLECLK_MHZ)
 #define RING 1024
@@ -29,9 +30,12 @@ static uint8_t ssd[CYLS*SECS*SZ], back[2100*1024], hfe[2100*1024];
  * The controller.
  */
 
-enum { IDLE, FIND_ID, FIND_DATA, WAIT_GAP, WRITING };
+enum { IDLE, FIND_ID, FIND_DATA, WAIT_GAP, WAIT_INDEX, WRITING };
 
 static struct {
+    /* The disk: FM and SZ, or MFM with larger sectors. */
+    bool_t mfm;
+    unsigned int rd_cell, sz;
     /* RDATA: the timer's and DMA's side of it. */
     bool_t rd_on;
     uint64_t rd_next;
@@ -39,15 +43,17 @@ static struct {
     uint64_t last_pulse;
     uint32_t window;
     unsigned int nr_cells, nr_bytes, want;
-    uint8_t buf[SZ+8];
+    uint8_t buf[MAX_SZ+8];
     bool_t in_field;
     /* Command. */
     unsigned int state, cyl, sec, count;
     bool_t write;
     const uint8_t *data; /* to write, or to expect */
     uint64_t t, gate_on;
-    uint8_t field[2*(6+1+SZ+2+1)];
-    unsigned int cell;
+    /* Cells to write, of @wr_cell sample clocks. */
+    uint8_t out[16*1024];
+    unsigned int nr_out, wr_cell, cell;
+    uint8_t last_out;
     unsigned int nr_done, nr_wrong;
     /* Measurements. */
     uint64_t gate_off, worst_back;
@@ -76,43 +82,70 @@ static uint8_t data_bits(uint32_t w)
     return x;
 }
 
+/* A byte to write; @mark gives it the clocks of an address mark. */
+static void put(uint8_t x, bool_t mark)
+{
+    unsigned int i, y = 0;
+
+    for (i = 0x80; i; i >>= 1) {
+        bool_t bit = !!(x & i);
+        y = (y << 2) | bit;
+        if (!h.mfm || !(bit | (h.last_out & 1)))
+            y |= 2;
+        h.last_out = bit;
+    }
+    if (mark)
+        y = h.mfm ? 0x4489 : (y & ~(2 << 6 | 2 << 8 | 2 << 10));
+    h.out[h.nr_out++] = y >> 8;
+    h.out[h.nr_out++] = y;
+}
+
+static void put_n(uint8_t x, unsigned int n)
+{
+    while (n--)
+        put(x, FALSE);
+}
+
+#define GAP (h.mfm ? 0x4e : 0xff)
+
+/* Sync bytes, an address mark, what follows it, and the CRC. */
+static void put_field(uint8_t mark, const uint8_t *p, unsigned int nr)
+{
+    uint16_t crc = crc16_ccitt(&mark, 1, h.mfm ? 0xcdb4 : 0xffff);
+    unsigned int i;
+
+    crc = crc16_ccitt(p, nr, crc);
+    put_n(0, h.mfm ? 12 : 6);
+    for (i = 0; h.mfm && (i < 3); i++)
+        put(0xa1, TRUE);
+    put(mark, !h.mfm);
+    for (i = 0; i < nr; i++)
+        put(p[i], FALSE);
+    put(crc >> 8, FALSE);
+    put(crc, FALSE);
+}
+
 static void make_field(void)
 {
-    static uint8_t raw[6+1+SZ+2+1];
-    uint16_t crc;
-    unsigned int i, j, x;
-
-    memset(raw, 0, 6);
-    raw[6] = 0xfb;
-    memcpy(&raw[7], h.data, SZ);
-    crc = crc16_ccitt(&raw[6], SZ+1, 0xffff);
-    raw[7+SZ] = crc >> 8;
-    raw[8+SZ] = crc;
-    raw[9+SZ] = 0xff;
-    for (i = 0; i < sizeof(raw); i++) {
-        for (j = x = 0; j < 8; j++)
-            x |= (2 | ((raw[i] >> j) & 1)) << (2*j);
-        if (i == 6)
-            x = 0xf56f; /* clock C7 */
-        h.field[2*i] = x >> 8;
-        h.field[2*i+1] = x;
-    }
+    h.nr_out = h.last_out = 0;
+    put_field(0xfb, h.data, h.sz);
+    put(GAP, FALSE);
 }
 
 static void field_done(uint64_t t)
 {
-    uint16_t crc = crc16_ccitt(h.buf, h.want, 0xffff);
+    uint16_t crc = crc16_ccitt(h.buf, h.want, h.mfm ? 0xcdb4 : 0xffff);
 
     if ((h.state == FIND_ID) && (h.buf[0] == 0xfe) && !crc
         && (h.buf[1] == h.cyl) && (h.buf[3] == h.sec)) {
         h.state = h.write ? WAIT_GAP : FIND_DATA;
-        h.t = t + 11*BYTE;
+        h.t = t + (h.mfm ? 22 : 11) * 16 * h.rd_cell;
         if (h.write)
             make_field();
     } else if ((h.state == FIND_DATA) && (h.buf[0] == 0xfb)) {
-        if (crc || memcmp(&h.buf[1], h.data, SZ))
+        if (crc || memcmp(&h.buf[1], h.data, h.sz))
             h.nr_wrong++;
-        h.data += SZ;
+        h.data += h.sz;
         h.sec++;
         h.nr_done++;
         h.state = --h.count ? FIND_ID : IDLE;
@@ -123,7 +156,10 @@ static void decoder_cell(unsigned int cell, uint64_t t)
 {
     h.window = (h.window << 1) | cell;
     if (!h.in_field) {
-        if ((h.window == 0xaaaaf57e) || (h.window == 0xaaaaf56f)) {
+        if (h.mfm) {
+            h.in_field = (h.window == 0x44894489);
+            h.nr_bytes = h.nr_cells = 0;
+        } else if ((h.window == 0xaaaaf57e) || (h.window == 0xaaaaf56f)) {
             h.in_field = TRUE;
             h.buf[0] = data_bits(h.window);
             h.want = (h.buf[0] == 0xfe) ? 7 : SZ+3;
@@ -132,7 +168,13 @@ static void decoder_cell(unsigned int cell, uint64_t t)
         }
     } else if (++h.nr_cells == 16) {
         h.nr_cells = 0;
-        h.buf[h.nr_bytes++] = data_bits(h.window);
+        h.buf[h.nr_bytes] = data_bits(h.window);
+        if (h.nr_bytes == 0) {
+            if (h.buf[0] == 0xa1)
+                return;
+            h.want = (h.buf[0] == 0xfe) ? 7 : h.sz+3;
+        }
+        h.nr_bytes++;
         if (h.nr_bytes == h.want) {
             h.in_field = FALSE;
             field_done(t);
@@ -142,7 +184,7 @@ static void decoder_cell(unsigned int cell, uint64_t t)
 
 static void rdata_pulse(uint64_t t)
 {
-    unsigned int n = (t - h.last_pulse + CELL/2) / CELL;
+    unsigned int n = (t - h.last_pulse + h.rd_cell/2) / h.rd_cell;
 
     if (h.await_back) {
         h.await_back = FALSE;
@@ -225,19 +267,23 @@ static void wdata_run(uint64_t now)
     }
     if (h.state != WRITING)
         return;
-    while ((t = (uint64_t)(h.cell + 1) * CELL) <= now - h.gate_on) {
-        if (h.cell == sizeof(h.field)*8) {
+    while ((t = (uint64_t)(h.cell + 1) * h.wr_cell) <= now - h.gate_on) {
+        if (h.cell == h.nr_out*8) {
             wgate_set(FALSE);
             h.gate_off = now;
             h.await_back = TRUE;
             decoder_reset();
-            h.data += SZ;
+            if (h.count == 0) { /* a whole track */
+                h.state = IDLE;
+                return;
+            }
+            h.data += h.sz;
             h.sec++;
             h.nr_done++;
             h.state = --h.count ? FIND_ID : IDLE;
             return;
         }
-        if (bit_get(h.field, h.cell++))
+        if (bit_get(h.out, h.cell++))
             dma_ring(2)[dma_step(2, DMA1_CH2_IRQ)] = t;
     }
 }
@@ -250,6 +296,10 @@ static void controller(void)
     bool_t index = (gpio_out_active >> 8) & 1;
 
     rdata_run(now);
+    if (index && !h.index_on && (h.state == WAIT_INDEX)) {
+        h.state = WAIT_GAP;
+        h.t = now;
+    }
     wdata_run(now);
     if (index && !h.index_on) {
         h.last_index = now;
@@ -267,6 +317,14 @@ static void run_us(unsigned int us)
         controller();
         board_run_us(10);
     }
+}
+
+static void controller_reset(bool_t mfm)
+{
+    memset(&h, 0, sizeof(h));
+    h.mfm = mfm;
+    h.sz = mfm ? MAX_SZ : SZ;
+    h.rd_cell = h.wr_cell = mfm ? MFM_CELL : CELL;
 }
 
 static void start(bool_t write, unsigned int cyl, unsigned int sec,
@@ -367,7 +425,7 @@ static void insert(bool_t use_hfe, unsigned int stick_ms)
     ff_cfg.write_drain = WDRAIN_background;
     ff_cfg.track_change = TRKCHG_realtime;
     ff_cfg.index_suppression = FALSE;
-    memset(&h, 0, sizeof(h));
+    controller_reset(FALSE);
     floppy_insert_image(is_hfe ? "T.HFE" : "T.SSD");
     board_hook = controller;
     run_us(250000);
@@ -678,7 +736,7 @@ TEST(background_load_from_anywhere)
         ff_cfg.write_drain = WDRAIN_background;
         ff_cfg.track_change = TRKCHG_realtime;
         ff_cfg.index_suppression = FALSE;
-        memset(&h, 0, sizeof(h));
+        controller_reset(FALSE);
         floppy_insert_image(f[k].name);
         board_hook = controller;
         run_us(450000);
@@ -725,6 +783,176 @@ TEST(background_load_from_anywhere)
                     f[k].name, wrong, n);
         floppy_cancel();
     }
+}
+
+/*
+ * Whole tracks of the host's own making: its sectors in an order, and at a
+ * data rate, that are not those of the track FlashFloppy makes of the image.
+ */
+
+/* Writes cylinder @cyl from the index for one revolution at @cell sample
+ * clocks a cell: sectors @first + 0, @step, 2*@step... of @nr, @gap bytes
+ * between them. */
+static void write_track(unsigned int cyl, unsigned int nr, unsigned int first,
+                        unsigned int step, unsigned int gap,
+                        unsigned int cell, const uint8_t *data)
+{
+    unsigned int i, j, len = SMP(time_ms(200)) / cell / 8;
+    uint8_t id[4];
+
+    h.nr_out = h.last_out = 0;
+    put_n(GAP, 16);
+    for (i = j = 0; i < nr; i++, j = (j + step) % nr) {
+        id[0] = cyl;
+        id[1] = 0;
+        id[2] = first + j;
+        id[3] = h.sz / 256;
+        put_field(0xfe, id, 4);
+        put_n(GAP, h.mfm ? 22 : 11);
+        put_field(0xfb, &data[j * h.sz], h.sz);
+        put_n(GAP, gap);
+    }
+    REQUIRE(h.nr_out <= len);
+    while (h.nr_out < len)
+        put(GAP, FALSE);
+    h.wr_cell = cell;
+    h.count = 0;
+    h.state = WAIT_INDEX;
+    finish();
+}
+
+/* Reads @nr sectors from the track in RAM, or as it is after a step away and
+ * back: each of them must be there, and with its data. */
+static void read_track(unsigned int cyl, unsigned int nr, unsigned int first,
+                       const uint8_t *data)
+{
+    h.nr_done = h.nr_wrong = 0;
+    start(FALSE, cyl, first, nr, data);
+    finish();
+    CHECK_EQ(h.nr_done, nr);
+    CHECK_EQ(h.nr_wrong, 0);
+}
+
+/* Single sectors written to a track that the host has put in another order.
+ * A data field has no number: the ID before it, which the host has read, says
+ * which sector it is, not its place on FlashFloppy's own track. */
+TEST(background_sector_into_reordered_track)
+{
+    unsigned int i, sec;
+    for (i = 0; i < ARRAY_SIZE(stick_ms); i++) {
+        insert(FALSE, stick_ms[i]);
+        step_in();
+        new_data(1, 0, SECS);
+        write_track(1, SECS, 0, 3, 20, CELL, DATA(1, 0));
+        for (sec = 0; sec < SECS; sec += 1 + i) {
+            new_data(1, sec, 1);
+            start(TRUE, 1, sec, 1, DATA(1, sec));
+            finish();
+        }
+        read_track(1, SECS, 0, DATA(1, 0));
+        wait_saved();
+        step_in();
+        step(FALSE);
+        read_track(1, SECS, 0, DATA(1, 0));
+        check_index();
+        check_file();
+    }
+}
+
+/* Tracks written up to 2% fast or slow, as by an Atari ST's 261 kbit/s: one
+ * revolution holds more or fewer cells. The track's end must not go over its
+ * beginning, nor must the end of a longer track stay behind a shorter one. */
+TEST(background_track_at_other_rate)
+{
+    static const unsigned int cell[] = { 283, 288, 293, 283, 293, 285, 291 };
+    unsigned int i;
+
+    insert(FALSE, 3);
+    step_in();
+    for (i = 0; i < ARRAY_SIZE(cell); i++) {
+        new_data(1, 0, SECS);
+        write_track(1, SECS, 0, 3, 16, cell[i], DATA(1, 0));
+        read_track(1, SECS, 0, DATA(1, 0));
+        new_data(1, i, 2);
+        start(TRUE, 1, i, 2, DATA(1, i));
+        finish();
+        read_track(1, SECS, 0, DATA(1, 0));
+    }
+    /* FlashFloppy's own track again. */
+    wait_saved();
+    step_in();
+    step(FALSE);
+    read_track(1, SECS, 0, DATA(1, 0));
+    check_index();
+    check_file();
+}
+
+/* The same in MFM, and for an image whose file has its sectors in the order
+ * of the track. */
+TEST(background_reordered_mfm_track)
+{
+    static const unsigned int cell[] = { MFM_CELL, 141, 147 };
+    const unsigned int trk_sz = 256 + 9*MAX_SZ;
+    static uint8_t dsk[256 + 4*(256 + 9*MAX_SZ)];
+    unsigned int c, i, j;
+    uint8_t *t, *d;
+
+    memcpy(dsk, "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+    dsk[48] = 4;
+    dsk[49] = 1;
+    dsk[50] = trk_sz & 0xff;
+    dsk[51] = trk_sz >> 8;
+    for (c = 0; c < 4; c++) {
+        t = &dsk[256 + c*trk_sz];
+        memcpy(t, "Track-Info\r\n", 12);
+        t[16] = c;
+        t[20] = 2;
+        t[21] = 9;
+        t[22] = 40;
+        t[23] = 0xe5;
+        for (i = 0; i < 9; i++) {
+            t[24+i*8] = c;
+            t[26+i*8] = 1+i;
+            t[27+i*8] = 2;
+        }
+        for (i = 256; i < trk_sz; i++)
+            t[i] = i * 13 + (i >> 8) * 7 + c;
+    }
+    drive_reset();
+    drive_add("T.DSK", dsk, sizeof(dsk));
+    floppy_boot();
+    ram_kb = 384;
+    ff_cfg.write_drain = WDRAIN_background;
+    ff_cfg.track_change = TRKCHG_realtime;
+    ff_cfg.index_suppression = FALSE;
+    controller_reset(TRUE);
+    floppy_insert_image("T.DSK");
+    board_hook = controller;
+    run_us(250000);
+
+    for (c = 0; c < ARRAY_SIZE(cell); c++) {
+        step_in();
+        d = &dsk[256 + (c+1)*trk_sz + 256];
+        read_track(c+1, 9, 1, d);
+        for (i = 0; i < 9*MAX_SZ; i++)
+            d[i] ^= 0xa5 + i;
+        write_track(c+1, 9, 1, 5, 20, cell[c], d);
+        read_track(c+1, 9, 1, d);
+        for (i = 0; i < 9; i++) {
+            for (j = 0; j < MAX_SZ; j++)
+                d[i*MAX_SZ + j] ^= 0x5a + i + j;
+            start(TRUE, c+1, 1+i, 1, &d[i*MAX_SZ]);
+            finish();
+        }
+        read_track(c+1, 9, 1, d);
+    }
+    check_index();
+    wait_saved();
+    floppy_cancel();
+    CHECK(!log_has("Missed write"));
+    CHECK(!log_has("underrun"));
+    drive_get("T.DSK", back, sizeof(back));
+    CHECK_MEM(back, dsk, sizeof(dsk));
 }
 
 /* The other values of write-drain with the same RAM. */

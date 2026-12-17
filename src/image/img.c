@@ -1840,6 +1840,17 @@ static int raw_find_first_write_sector(
         base -= enc_sec_sz(im, &im->img.sec_info[*sec_map++]);
     }
 
+    /* The ID that the host has read comes first: the track may be one that the
+     * host has written, with the sectors in another order. */
+    if (write->has_idam && ((i >= trk->nr_sectors)
+                || (im->img.sec_info[*sec_map].r != write->idam_r))) {
+        for (i = 0; i < trk->nr_sectors; i++)
+            if (im->img.sec_info[i].r == write->idam_r)
+                return i;
+        log("Wr.ID Bad Sector: %02x\n", write->idam_r);
+        return -2;
+    }
+
     /* Convert rotational order to logical order. */
     if (i >= trk->nr_sectors) {
         log("Bad Wr.Off: %d\n", base);

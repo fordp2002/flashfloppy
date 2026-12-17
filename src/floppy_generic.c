@@ -473,6 +473,7 @@ static void wdata_start(void)
     start_pos *= SAMPLECLK_MHZ / STK_MHZ;
     write = get_write(image, image->wr_prod);
     write->start = start_pos;
+    write->has_idam = FALSE;
     write->track = drive_calc_track(&drive);
 
     /* Allow IDX pulses while handling a write. */
@@ -741,6 +742,7 @@ static void IRQ_wdata_dma(void)
     struct write *write = NULL;
 #if TARGET == TARGET_shugart
     uint32_t bc_prev;
+    uint16_t prev_prev;
 #endif
 
     /* Clear DMA peripheral interrupts. */
@@ -780,10 +782,11 @@ static void IRQ_wdata_dma(void)
             /* Runt flux, much shorter than bitcell clock. Merge it forward. */
             continue;
         }
-        prev = next;
 #if TARGET == TARGET_shugart
+        prev_prev = prev;
         bc_prev = bc_prod;
 #endif
+        prev = next;
         while ((curr -= cell) > 0) {
             bc_dat <<= 1;
             bc_prod++;
@@ -796,7 +799,7 @@ static void IRQ_wdata_dma(void)
         bc_prod++;
 #if TARGET == TARGET_shugart
         if (bg.on)
-            bg_write_cells(bc_dat, bc_prod - bc_prev);
+            bg_write_cells(bc_dat, bc_prod - bc_prev, prev - prev_prev);
 #endif
         switch (sync) {
         case SYNC_fm:
@@ -837,7 +840,7 @@ static void IRQ_wdata_dma(void)
 
 #if TARGET == TARGET_shugart
     if (write != NULL)
-        bg.wr_open = FALSE;
+        bg_write_close();
     if ((image->wr_bc == image->wr_prod) && (dma_wr->state == DMA_stopping))
         bg_read_restart();
 #endif

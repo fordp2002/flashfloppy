@@ -477,6 +477,17 @@ static int dsk_find_first_write_sector(
             base += im->dsk.dam_sz_post;
     }
 
+    /* The ID that the host has read comes first: the track may be one that the
+     * host has written, with the sectors in another order. */
+    if (write->has_idam && ((i >= tib->nr_secs)
+                            || (tib->sib[i].r != write->idam_r))) {
+        for (i = 0; i < tib->nr_secs; i++)
+            if (tib->sib[i].r == write->idam_r)
+                return i;
+        log("Wr.ID Bad Sector: %02x\n", write->idam_r);
+        return -2;
+    }
+
     if (i >= tib->nr_secs) {
         log("Bad Wr.Off: %d\n", base);
         return -2;
