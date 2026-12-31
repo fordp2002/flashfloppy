@@ -313,6 +313,243 @@ TEST(img_write_flux)
 }
 
 /*
+ * IMG.CFG off-track and blank: a 360 kB disk in a 1.2 MB drive, with nothing
+ * between its tracks, and disks that are not formatted yet.
+ */
+
+static const struct geom pc360 = { 40, 2, 9, 512, -1 };
+static const char blank_mark[] = "FF-UNFORMATTED!\n";
+
+#define CFG_360 "[]\ncyls = 40\nheads = 2\nsecs = 9\nbps = 512\n"
+
+static void drive_with_cfg(const char *cfg)
+{
+    drive_reset();
+    drive_add("IMG.CFG", cfg, strlen(cfg));
+    drive_add("PC360.IMG", img, img_size(&pc360));
+}
+
+static void mount_360(const char *cfg)
+{
+    drive_with_cfg(cfg);
+    REQUIRE(image_mount("PC360.IMG") == FR_OK);
+}
+
+/* Track @track reads as noise: MFM's flux intervals of 2 to 4 cells, or FM's
+ * of 1 or 2 of its own, another every revolution, and no sectors. */
+static void check_noise(unsigned int track, bool_t fm)
+{
+    static uint8_t again[sizeof(cells)];
+    uint32_t len, i, last = 0, ones = 0;
+
+    len = image_stream(track, again, sizeof(again));
+    CHECK_EQ(image_stream(track, cells, sizeof(cells)), len);
+    CHECK_EQ(len * 8, im->tracklen_bc);
+    CHECK(memcmp(cells, again, len));
+    CHECK_EQ(mfm_decode(len * 8), 0);
+    /* The first word follows from what the ring held before. */
+    for (i = 16; i < len * 8; i++) {
+        if (!cell(i))
+            continue;
+        if (last && ((i - last > (fm ? 2 : 4)) || (i - last < (fm ? 1 : 2))))
+            ft_fail(__FILE__, __LINE__, "track %u: interval of %u cells",
+                    track, i - last);
+        last = i;
+        ones++;
+    }
+    CHECK(ones > len * 8 / 5);
+}
+
+/* The steps between the cylinders of a disk of 40 in a drive of 80. */
+TEST(img_off_track)
+{
+    make_img(&pc360);
+    /* As ever, both steps read the same track. */
+    mount_360(CFG_360 "step = 2\n");
+    CHECK_EQ(mfm_decode(image_stream(11*2 + 1, cells, sizeof(cells)) * 8), 9);
+
+    mount_360(CFG_360 "step = 2\noff-track = blank\n");
+    for (unsigned int c = 0; c < 80; c++) {
+        if (c & 1) {
+            check_noise(c*2 + 1, FALSE);
+            check_noise(c*2, FALSE);
+        } else {
+            unsigned int nr, len, h, i;
+            for (h = 0; h < 2; h++) {
+                len = image_stream(c*2 + h, cells, sizeof(cells));
+                nr = mfm_decode(len * 8);
+                CHECK_EQ(nr, 9);
+                for (i = 0; i < nr; i++) {
+                    CHECK_EQ(secs[i].c, c/2);
+                    CHECK(secs[i].data_ok);
+                    CHECK_MEM(secs[i].data, sector(&pc360, c/2, h, secs[i].r),
+                              512);
+                }
+            }
+        }
+    }
+    /* From the middle of a revolution too. */
+    image_stream_from(3*2, 31337, cells, 50000);
+    CHECK_EQ(mfm_decode(50000), 0);
+
+    /* Without steps between the cylinders it means nothing. */
+    mount_360(CFG_360 "off-track = blank\n");
+    check_track(&pc360, 11, 1);
+}
+
+/* A write between two tracks does not reach either of them. */
+TEST(img_off_track_write)
+{
+    static uint8_t w[2048];
+    static uint8_t field[512];
+    uint32_t nr_cells, start;
+
+    make_img(&pc360);
+    mount_360(CFG_360 "step = 2\noff-track = blank\n");
+    REQUIRE(mfm_decode(image_stream(10*2, cells, sizeof(cells)) * 8) == 9);
+    start = secs[3].data_cell - 16*16;
+    memset(field, 0x5a, sizeof(field));
+    nr_cells = make_dam_write(w, field, 512, FALSE);
+    image_write(11*2, start, w, nr_cells);
+    image_sync();
+    drive_get("PC360.IMG", file, sizeof(file));
+    CHECK_MEM(file, img, img_size(&pc360));
+    /* The same on the track, by the write after it. */
+    memcpy(sector(&pc360, 5, 0, secs[3].r), field, 512);
+    image_write(10*2, start, w, nr_cells);
+    image_sync();
+    drive_get("PC360.IMG", file, sizeof(file));
+    CHECK_MEM(file, img, img_size(&pc360));
+}
+
+static void mark_blank(unsigned int cyl, unsigned int head)
+{
+    memcpy(sector(&pc360, cyl, head, 1), blank_mark, 16);
+}
+
+/* A whole track as a controller formats it, sector IDs and all. */
+static uint32_t make_format(uint8_t *w, unsigned int cyl, unsigned int head,
+                            uint8_t fill)
+{
+    static uint8_t data[512];
+    unsigned int r, i, j, prev;
+    uint32_t pos = 0;
+    uint16_t crc;
+
+    memset(data, fill, sizeof(data));
+    for (i = prev = 0; i < 80; i++)
+        put_mfm(w, &pos, 0x4e, &prev);
+    for (r = 1; r <= 9; r++) {
+        uint8_t id[8] = { 0xa1, 0xa1, 0xa1, 0xfe, cyl, head, r, 2 };
+        for (i = 0; i < 12; i++)
+            put_mfm(w, &pos, 0x00, &prev);
+        for (i = 0; i < 3; i++) {
+            w[pos/8] = 0x44;
+            w[pos/8 + 1] = 0x89;
+            pos += 16;
+        }
+        prev = 1;
+        for (i = 3; i < 8; i++)
+            put_mfm(w, &pos, id[i], &prev);
+        crc = crc16_ccitt(id, 8, 0xffff);
+        put_mfm(w, &pos, crc >> 8, &prev);
+        put_mfm(w, &pos, crc & 0xff, &prev);
+        for (i = 0; i < 22; i++)
+            put_mfm(w, &pos, 0x4e, &prev);
+        /* The data field, and 80 of the gap bytes behind it. */
+        j = make_dam_write(&w[pos/8], data, 512, FALSE);
+        pos += j - 70*16;
+        prev = 0;
+    }
+    return pos;
+}
+
+TEST(img_blank)
+{
+    static uint8_t w[16*1024], field[512];
+    uint32_t nr_cells, start;
+    unsigned int r;
+
+    make_img(&pc360);
+    mark_blank(0, 0);
+    mark_blank(7, 1);
+
+    /* Data like any other, unless the image is said to be blank. */
+    mount_360(CFG_360);
+    check_track(&pc360, 7, 1);
+
+    mount_360(CFG_360 "blank = yes\n");
+    check_noise(0, FALSE);
+    check_noise(7*2 + 1, FALSE);
+    check_track(&pc360, 7, 0);
+    check_track(&pc360, 0, 1);
+    start = secs[4].data_cell - 16*16;
+
+    /* A data field alone: nothing gives it a sector. */
+    memset(field, 0x5a, sizeof(field));
+    nr_cells = make_dam_write(w, field, 512, FALSE);
+    image_write(7*2 + 1, start, w, nr_cells);
+    image_sync();
+    CHECK(log_has("DAM Unknown"));
+    drive_get("PC360.IMG", file, sizeof(file));
+    CHECK_MEM(file, img, img_size(&pc360));
+    check_noise(7*2 + 1, FALSE);
+
+    /* Formatted, it is a track like the others, at once and from then on. */
+    nr_cells = make_format(w, 7, 1, 0xf6);
+    REQUIRE(nr_cells < 100000);
+    image_write(7*2 + 1, 0, w, nr_cells);
+    for (r = 1; r <= 9; r++)
+        memset(sector(&pc360, 7, 1, r), 0xf6, 512);
+    check_track(&pc360, 7, 1);
+    write_sector(&pc360, 7, 1, 5, FALSE);
+    image_sync();
+    check_noise(0, FALSE);
+    check_track(&pc360, 7, 1);
+    drive_get("PC360.IMG", file, sizeof(file));
+    CHECK_MEM(file, img, img_size(&pc360));
+    REQUIRE(image_mount("PC360.IMG") == FR_OK);
+    check_track(&pc360, 7, 1);
+    check_noise(0, FALSE);
+}
+
+/* The mark is the first sector's in the file, whatever comes first on the
+ * track, and FM has noise of its own. */
+TEST(img_blank_fm)
+{
+    static uint8_t ssd[40*10*256];
+
+    memset(ssd, 0xe5, sizeof(ssd));
+    memcpy(&ssd[(3*10 + 0)*256], blank_mark, 16);
+    memcpy(&ssd[(5*10 + 1)*256], blank_mark, 16);
+    drive_reset();
+#define CFG_FM "[]\ncyls = 40\nheads = 1\nsecs = 10\nbps = 256\nid = 0\n" \
+    "mode = fm\ncskew = 3\nblank = yes\n"
+    drive_add("IMG.CFG", CFG_FM, strlen(CFG_FM));
+    drive_add("FM.IMG", ssd, sizeof(ssd));
+    REQUIRE(image_mount("FM.IMG") == FR_OK);
+    CHECK_EQ(image_stream(0, cells, sizeof(cells)), 6252);
+    CHECK_EQ(im->sync, SYNC_fm);
+    CHECK(!im->img.trk_blank);
+    check_noise(3*2, TRUE);
+    image_stream(5*2, cells, sizeof(cells));
+    CHECK(!im->img.trk_blank);
+}
+
+/* A section's options do not leak into the next that fits better. */
+TEST(img_cfg_sections)
+{
+    make_img(&pc360);
+    mark_blank(3, 0);
+    mount_360("[]\ncyls = 40\nheads = 2\nsecs = 9\nbps = 512\n"
+              "max-cyl = 41\nblank = yes\noff-track = blank\n"
+              "[::368640]\ncyls = 40\nheads = 2\nsecs = 9\nbps = 512\n");
+    CHECK_EQ(im->max_cyl, 0);
+    CHECK(!im->img.off_track_blank);
+    check_track(&pc360, 3, 0);
+}
+
+/*
  * HFE: bit cells written as they come, LSB first in the file.
  */
 

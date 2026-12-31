@@ -400,7 +400,7 @@ static void POLL_step(void *unused)
      *  (3) We haven't hit a cylinder hard limit. */
     switch (pha) {
     case m(1): /* Phase +1 only */
-        if (drv->cyl == ff_cfg.max_cyl)
+        if (drv->cyl >= floppy_max_cyl())
             goto out;
         drv->step.inward = TRUE;
         break;
@@ -472,7 +472,8 @@ static void IRQ_STEP_changed(void)
     drv->step.below_trk0 = (ff_cfg.da_negative_steps && (drv->cyl == 0)
                             && (!drv->step.inward || neg_steps));
     if (!drv->step.below_trk0
-        && (drv->cyl == (drv->step.inward ? ff_cfg.max_cyl : 0)))
+        && (drv->step.inward ? (drv->cyl >= floppy_max_cyl())
+            : (drv->cyl == 0)))
         return;
 
     /* Valid step request for this drive: start the step operation. */

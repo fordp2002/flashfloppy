@@ -291,12 +291,21 @@ void floppy_set_fintf_mode(void)
            pin34_inverted ? "not-" : "", outp_name[pin34] ?: "?");
 }
 
+unsigned int floppy_max_cyl(void)
+{
+    struct image *im = image;
+    return (im && im->max_cyl) ? min(im->max_cyl, ff_cfg.max_cyl)
+        : ff_cfg.max_cyl;
+}
+
 void floppy_set_max_cyl(void)
 {
     struct drive *drv = &drive;
+    unsigned int max_cyl;
     IRQ_global_disable();
-    if (drv->cyl > ff_cfg.max_cyl)
-        drv->cyl = ff_cfg.max_cyl;
+    max_cyl = floppy_max_cyl();
+    if (drv->cyl > max_cyl)
+        drv->cyl = max_cyl;
     IRQ_global_enable();
 }
 

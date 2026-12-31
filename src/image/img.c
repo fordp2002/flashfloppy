@@ -28,6 +28,10 @@ static bool_t fm_read_track(struct image *im);
 static void *align_p(void *p);
 static void check_p(void *p, struct image *im);
 
+/* IMG.CFG blank: A track whose first sector starts with this in the image
+ * file is unformatted, until that sector is written. */
+static const char blank_mark[16] = "FF-UNFORMATTED!\n";
+
 #define SIMPLE_EMPTY_TRK 2 /* if has_empty */
 const static struct simple_layout {
     uint16_t nr_sectors, rpm, data_rate;
@@ -196,6 +200,7 @@ static void reset_all_params(struct image *im)
 {
     memset(&im->img, 0, sizeof(im->img));
     im->nr_cyls = im->nr_sides = 0;
+    im->max_cyl = 0;
 }
 
 static const struct image_handler *raw_type_open(
@@ -307,6 +312,9 @@ static const struct image_handler *tag_open(struct image *im, char *tag)
         IMGCFG_iam,
         IMGCFG_rate,
         IMGCFG_file_layout,
+        IMGCFG_max_cyl,
+        IMGCFG_off_track,
+        IMGCFG_blank,
         IMGCFG_nr
     };
 
@@ -332,6 +340,9 @@ static const struct image_handler *tag_open(struct image *im, char *tag)
         "iam\0"
         "rate\0"
         "file-layout\0"
+        "max-cyl\0"
+        "off-track\0"
+        "blank\0"
         ;
 
     int match, active, option, nr_t = 0;
@@ -530,6 +541,15 @@ static const struct image_handler *tag_open(struct image *im, char *tag)
             }
             break;
         }
+        case IMGCFG_max_cyl:
+            im->max_cyl = strtol(opts.arg, NULL, 10);
+            break;
+        case IMGCFG_off_track:
+            im->img.off_track_blank = !strcmp(opts.arg, "blank");
+            break;
+        case IMGCFG_blank:
+            im->img.may_be_blank = !strcmp(opts.arg, "yes");
+            break;
 
         }
     }
@@ -1611,6 +1631,22 @@ static unsigned int file_idx(
         : (_c * im->nr_sides) + _s;
 }
 
+/* Offset of the current track's sector @sec_nr, in file order, from the
+ * start of the track in the image file. */
+static uint32_t raw_sec_off(struct image *im, unsigned int sec_nr)
+{
+    struct raw_sec *sec = im->img.sec_info;
+    uint32_t off = 0;
+
+    if (im->img.file_sec_offsets)
+        return im->img.file_sec_offsets[sec_nr];
+    if (im->img.trk->img_bps != 0)
+        return sec_nr * im->img.trk->img_bps;
+    while (sec_nr--)
+        off += sec_sz(sec++->n);
+    return off;
+}
+
 static void raw_seek_track(
     struct image *im, uint16_t track, unsigned int cyl, unsigned int side)
 {
@@ -1670,6 +1706,20 @@ static void raw_seek_track(
         }
         im->img.trk_off = off;
     }
+
+    im->img.trk_blank = FALSE;
+    if (im->img.may_be_blank && (im->img.trk->nr_sectors != 0)) {
+        char mark[sizeof(blank_mark)];
+        F_lseek(&im->fp, im->img.trk_off + raw_sec_off(im, 0));
+        F_read(&im->fp, mark, sizeof(mark), NULL);
+        im->img.trk_blank = !memcmp(mark, blank_mark, sizeof(mark));
+    }
+}
+
+/* No track under the head, so nothing but noise to read? */
+static bool_t raw_is_noise(struct image *im)
+{
+    return im->img.between_tracks || im->img.trk_blank;
 }
 
 static uint32_t calc_start_pos(struct image *im)
@@ -1754,6 +1804,7 @@ static void raw_setup_track(
     struct image_buf *rd = &im->bufs.read_data;
     struct image_buf *bc = &im->bufs.read_bc;
     uint32_t decode_off, start_ticks = start_pos ? *start_pos : 0;
+    uint16_t phys_track = track;
     uint8_t cyl, side;
 
     cyl = track / (2*im->step);
@@ -1762,6 +1813,9 @@ static void raw_setup_track(
     track = cyl*2 + side;
     if (track != im->cur_track)
         raw_seek_track(im, track, cyl, side);
+
+    im->img.between_tracks = im->img.off_track_blank
+        && (((phys_track / 2) % im->step) != 0);
 
     im->img.write_sector = -1;
 
@@ -1776,7 +1830,7 @@ static void raw_setup_track(
     bc->prod = bc->cons = 0;
 
     if (start_pos) {
-        decode_off = calc_start_pos(im);
+        decode_off = raw_is_noise(im) ? 0 : calc_start_pos(im);
 
         image_read_track(im);
         bc->cons = decode_off * 16;
@@ -1814,8 +1868,46 @@ void process_data(struct image *im, void *p, unsigned int len)
     }
 }
 
+/* Generate bitcells of random data without any address marks: what a drive
+ * makes of a track that was never written, near enough. */
+static bool_t noise_read_track(struct image *im)
+{
+    const unsigned int nr = 256; /* words */
+    struct image_buf *bc = &im->bufs.read_bc;
+    uint16_t *bc_b = bc->p;
+    uint32_t bc_mask = bc->len / 2 - 1;
+    uint32_t bc_p = bc->prod / 16, bc_c = bc->cons / 16;
+    uint32_t x = im->img.noise ?: 0x4e4f4953;
+    uint16_t w, pr;
+    unsigned int i;
+
+    if ((uint16_t)(bc_p - bc_c) + nr > bc_mask + 1)
+        return FALSE;
+
+    pr = be16toh(bc_b[(bc_p-1) & bc_mask]);
+    for (i = 0; i < nr; i++) {
+        /* xorshift32 */
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        w = mfmtab[(uint8_t)(x >> 24)];
+        if (im->sync == SYNC_fm)
+            w |= 0xaaaa;
+        else
+            w &= ~(pr << 15);
+        bc_b[bc_p++ & bc_mask] = htobe16(w);
+        pr = w;
+    }
+
+    im->img.noise = x;
+    bc->prod = bc_p * 16;
+    return TRUE;
+}
+
 static bool_t raw_read_track(struct image *im)
 {
+    if (raw_is_noise(im))
+        return noise_read_track(im);
     return (im->sync == SYNC_fm) ? fm_read_track(im) : mfm_read_track(im);
 }
 
@@ -1880,6 +1972,15 @@ static bool_t raw_write_track(struct image *im)
     flush = (im->wr_cons != im->wr_bc);
     if (flush)
         p = (write->bc_end + 15) / 16;
+
+    if (im->img.between_tracks) {
+        /* The image has nowhere to keep this. */
+        if ((int16_t)(p - c) > 0)
+            wr->cons = p * 16;
+        if (flush)
+            log("Write between tracks: dropped\n");
+        return flush;
+    }
 
     while ((int16_t)(p - c) > 128) {
 
@@ -1957,7 +2058,9 @@ static bool_t raw_write_track(struct image *im)
 
             if (sec_nr < 0) {
                 if (sec_nr == -1) {
-                    sec_nr = raw_find_first_write_sector(im, write, trk);
+                    /* On an unformatted track there is no ID to go by. */
+                    sec_nr = im->img.trk_blank ? -2
+                        : raw_find_first_write_sector(im, write, trk);
                     im->img.write_sector = sec_nr;
                 }
                 if (sec_nr < 0) {
@@ -1970,16 +2073,7 @@ static bool_t raw_write_track(struct image *im)
 
             sec = &im->img.sec_info[sec_nr];
 
-            if (im->img.file_sec_offsets) {
-                off = im->img.file_sec_offsets[sec_nr];
-            } else if (trk->img_bps != 0) {
-                off = sec_nr * trk->img_bps;
-            } else {
-                sec = im->img.sec_info;
-                for (i = off = 0; i < sec_nr; i++)
-                    off += sec_sz(sec++->n);
-            }
-            off += im->img.trk_off;
+            off = im->img.trk_off + raw_sec_off(im, sec_nr);
             off += im->img.decode_data_pos;
 
             if (im->img.decode_data_pos < sec_sz) {
@@ -2001,6 +2095,8 @@ static bool_t raw_write_track(struct image *im)
                 crc = crc16_ccitt(wrbuf, nr, crc);
                 process_data(im, wrbuf, nr);
                 F_write(&im->fp, wrbuf, nr, NULL);
+                if (sec_nr == 0)
+                    im->img.trk_blank = FALSE; /* its mark is gone */
                 printk(" %u us", time_diff(t, time_now()) / TIME_MHZ);
                 im->img.decode_data_pos += nr;
                 if (im->img.decode_data_pos < sec_sz)

@@ -118,6 +118,11 @@ struct img_image {
     uint32_t idx_sz, idam_sz;
     uint16_t dam_sz_pre, dam_sz_post;
     void *heap_bottom;
+    /* Simulation of a real disk and drive (IMG.CFG off-track, blank). */
+    bool_t off_track_blank, may_be_blank; /* as configured */
+    bool_t between_tracks; /* the head is between two cylinders */
+    bool_t trk_blank; /* the current track is unformatted */
+    uint32_t noise; /* LFSR */
 };
 
 struct dsk_image {
@@ -192,6 +197,7 @@ struct image {
     /* Info about image as a whole. */
     uint8_t nr_cyls, nr_sides;
     uint8_t step, hswap;
+    uint8_t max_cyl; /* The drive's end stop with this image (0: none). */
 
     /* Data buffers. */
     struct image_bufs bufs;
@@ -339,6 +345,8 @@ struct track_info {
 void floppy_get_track(struct track_info *ti);
 void floppy_set_fintf_mode(void);
 void floppy_set_max_cyl(void);
+/* The last cylinder that the head can reach with the current image. */
+unsigned int floppy_max_cyl(void);
 static inline unsigned int im_nphys_cyls(struct image *im)
 {
     return min_t(unsigned int, im->nr_cyls * (im->step?:1), 255);

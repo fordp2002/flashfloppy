@@ -54,7 +54,7 @@ static struct {
     uint8_t out[16*1024];
     unsigned int nr_out, wr_cell, cell;
     uint8_t last_out;
-    unsigned int nr_done, nr_wrong;
+    unsigned int nr_done, nr_wrong, nr_ids;
     /* Measurements. */
     uint64_t gate_off, worst_back;
     bool_t await_back;
@@ -136,6 +136,8 @@ static void field_done(uint64_t t)
 {
     uint16_t crc = crc16_ccitt(h.buf, h.want, h.mfm ? 0xcdb4 : 0xffff);
 
+    if ((h.buf[0] == 0xfe) && !crc)
+        h.nr_ids++;
     if ((h.state == FIND_ID) && (h.buf[0] == 0xfe) && !crc
         && (h.buf[1] == h.cyl) && (h.buf[3] == h.sec)) {
         h.state = h.write ? WAIT_GAP : FIND_DATA;
@@ -952,6 +954,83 @@ TEST(background_reordered_mfm_track)
     CHECK(!log_has("Missed write"));
     CHECK(!log_has("underrun"));
     drive_get("T.DSK", back, sizeof(back));
+    CHECK_MEM(back, dsk, sizeof(dsk));
+}
+
+/* No ID comes from the disk in more than a revolution. */
+static void check_no_ids(void)
+{
+    h.nr_ids = 0;
+    decoder_reset();
+    run_us(450000);
+    CHECK_EQ(h.nr_ids, 0);
+}
+
+/* Steps in the first half of a revolution: a step some 7 to 10 ms before the
+ * index, while the new track is being fetched, loses that index pulse. */
+static void step_early(bool_t inward)
+{
+    while (SMP(time_now()) - h.last_index > MS(100))
+        run_us(10);
+    step(inward);
+}
+
+/* IMG.CFG's blank and off-track: a blank 40-track disk formatted in a drive
+ * of 80 tracks, and a write between two of its tracks. */
+TEST(background_blank_disk)
+{
+    static const char cfg[] = "[]\ncyls = 40\nheads = 1\nsecs = 9\n"
+        "bps = 512\nstep = 2\noff-track = blank\nblank = yes\n";
+    const unsigned int trk_sz = 9*MAX_SZ;
+    static uint8_t dsk[40*9*MAX_SZ], other[9*MAX_SZ];
+    unsigned int c, i;
+
+    memset(dsk, 0, sizeof(dsk));
+    memset(other, 0x5a, sizeof(other));
+    for (c = 0; c < 40; c++)
+        memcpy(&dsk[c*trk_sz], "FF-UNFORMATTED!\n", 16);
+    drive_reset();
+    drive_add("IMG.CFG", cfg, sizeof(cfg)-1);
+    drive_add("T.IMG", dsk, sizeof(dsk));
+    floppy_boot();
+    ram_kb = 384;
+    ff_cfg.write_drain = WDRAIN_background;
+    ff_cfg.track_change = TRKCHG_realtime;
+    ff_cfg.index_suppression = FALSE;
+    controller_reset(TRUE);
+    floppy_insert_image("T.IMG");
+    board_hook = controller;
+    run_us(250000);
+    stick_write_us = 12000;
+
+    for (c = 0; c < 3; c++) {
+        check_no_ids();
+        for (i = 0; i < trk_sz; i++)
+            dsk[c*trk_sz + i] = i * 13 + (i >> 8) * 7 + c;
+        write_track(c, 9, 1, 1, 60, MFM_CELL, &dsk[c*trk_sz]);
+        read_track(c, 9, 1, &dsk[c*trk_sz]);
+        step_early(TRUE);
+        check_no_ids();
+        if (c == 1) {
+            /* Lost once the head has moved, as the image cannot hold it. */
+            write_track(c, 9, 1, 1, 60, MFM_CELL, other);
+            wait_saved();
+            stick_write_us = 12000;
+        }
+        step_early(FALSE);
+        read_track(c, 9, 1, &dsk[c*trk_sz]);
+        step_early(TRUE);
+        check_no_ids();
+        step_early(TRUE);
+    }
+    check_no_ids();
+    check_index();
+    wait_saved();
+    floppy_cancel();
+    CHECK(!log_has("Missed write"));
+    CHECK(!log_has("underrun"));
+    CHECK(log_has("Write between tracks: dropped"));
+    drive_get("T.IMG", back, sizeof(back));
     CHECK_MEM(back, dsk, sizeof(dsk));
 }
 

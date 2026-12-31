@@ -286,6 +286,7 @@ static void floppy_mount(struct slot *slot)
 
     /* Make allocated state globally visible now. */
     drv->image = image = im;
+    floppy_set_max_cyl(); /* this image may have an end stop of its own */
     barrier(); /* image ptr /then/ dma rings */
     dma_rd = _dma_rd;
     dma_wr = _dma_wr;

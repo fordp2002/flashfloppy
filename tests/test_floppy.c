@@ -125,6 +125,54 @@ TEST(floppy_shugart_steps)
     CHECK_EQ(track(), ff_cfg.max_cyl);
 }
 
+/* IMG.CFG max-cyl: the drive's end stop, for as long as the image is in. */
+TEST(floppy_shugart_end_stop)
+{
+    static const char cfg[] =
+        "[]\ncyls = 40\nheads = 2\nsecs = 9\nbps = 512\nmax-cyl = 41\n"
+        "[::737280]\ncyls = 80\nheads = 2\nsecs = 9\nbps = 512\n"
+        "[::655360]\ncyls = 80\nheads = 2\nsecs = 8\nbps = 512\n"
+        "max-cyl = 255\n";
+    static uint8_t zeroes[737280];
+
+    drive_reset();
+    drive_add("IMG.CFG", cfg, sizeof(cfg)-1);
+    drive_add("PC360.IMG", zeroes, 368640);
+    drive_add("PC720.IMG", zeroes, 737280);
+    drive_add("PC640.IMG", zeroes, 655360);
+    board_reset();
+    floppy_init();
+    pin_set(PA, 0, FALSE); /* selected */
+
+    /* The head is beyond the end stop as the image goes in. */
+    floppy_set_cyl(0, 60);
+    floppy_insert_image("PC360.IMG");
+    CHECK_EQ(track(), 41);
+    steps(3, TRUE);
+    CHECK_EQ(track(), 41);
+    steps(2, FALSE);
+    CHECK_EQ(track(), 39);
+    steps(5, TRUE);
+    CHECK_EQ(track(), 41);
+    steps(50, FALSE);
+    CHECK_EQ(track(), 0);
+
+    /* Another image: the section before it in the file leaves nothing. */
+    floppy_cancel();
+    floppy_insert_image("PC720.IMG");
+    steps(100, TRUE);
+    CHECK_EQ(track(), 100);
+
+    /* FF.CFG's own limit still holds below the image's. */
+    floppy_cancel();
+    ff_cfg.max_cyl = 90;
+    floppy_insert_image("PC640.IMG");
+    CHECK_EQ(track(), 90);
+    steps(3, TRUE);
+    CHECK_EQ(track(), 90);
+    floppy_cancel();
+}
+
 #endif
 
 /*

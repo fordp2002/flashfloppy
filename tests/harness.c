@@ -337,15 +337,26 @@ void fatfs_from_slot(FIL *file, const struct slot *slot, BYTE mode)
     file->dir_ptr = slot->dir_ptr;
 }
 
-/* No IMG.CFG on the test drive. */
-bool_t get_img_cfg(struct slot *slot)
+static void slot_from_file(struct slot *slot, const FIL *f)
 {
-    return FALSE;
+    memset(slot, 0, sizeof(*slot));
+    slot->attributes = f->obj.attr;
+    slot->firstCluster = f->obj.sclust;
+    slot->size = f->obj.objsize;
+    slot->dir_sect = f->dir_sect;
+    slot->dir_ptr = f->dir_ptr;
 }
 
-int get_next_opt(struct opts *opts)
+/* The IMG.CFG that the test may have put on the drive. */
+bool_t get_img_cfg(struct slot *slot)
 {
-    return OPT_eof;
+    FIL f;
+
+    if ((other_read != NULL) || (f_open(&f, "IMG.CFG", FA_READ) != FR_OK))
+        return FALSE;
+    slot_from_file(slot, &f);
+    f_close(&f);
+    return TRUE;
 }
 
 /*
@@ -419,12 +430,7 @@ static FRESULT mount(const char *name, bool_t fast_seek)
     drive_mount();
     if ((fr = f_open(&f, name, FA_READ)) != FR_OK)
         ft_abort(__FILE__, __LINE__, "f_open(%s) gave %d", name, fr);
-    memset(&slot, 0, sizeof(slot));
-    slot.attributes = f.obj.attr;
-    slot.firstCluster = f.obj.sclust;
-    slot.size = f.obj.objsize;
-    slot.dir_sect = f.dir_sect;
-    slot.dir_ptr = f.dir_ptr;
+    slot_from_file(&slot, &f);
     f_close(&f);
     snprintf(slot.name, sizeof(slot.name), "%s", name);
     if (dot != NULL) {
